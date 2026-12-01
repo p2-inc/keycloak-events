@@ -4,6 +4,8 @@ import com.google.auto.service.AutoService;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.phasetwo.keycloak.events.auth.OAuth2TokenCache;
 import java.time.Duration;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import lombok.extern.jbosslog.JBossLog;
@@ -30,6 +32,13 @@ public class WebhookSenderEventListenerProviderFactory
   private int batchThreads = Runtime.getRuntime().availableProcessors();
   private int batchHttpTimeoutMillis = DEFAULT_BATCH_HTTP_TIMEOUT_MILLIS;
   private Duration shutdownDrainTimeout = Duration.ofMillis(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MILLIS);
+  private String batchMetrics = METRICS_WEBHOOK;
+
+  /** batchMetrics: meters per webhook (the default), for all webhooks together, or none. */
+  static final String METRICS_WEBHOOK = "webhook";
+
+  static final String METRICS_AGGREGATE = "aggregate";
+  static final String METRICS_NONE = "none";
 
   // created on the first batched event, so servers that don't batch start no threads for it
   private volatile WebhookBatcher batcher;
@@ -71,9 +80,21 @@ public class WebhookSenderEventListenerProviderFactory
     shutdownDrainTimeout =
         Duration.ofMillis(
             positive(scope, "shutdownDrainTimeout", DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MILLIS));
+    batchMetrics = scope.get("batchMetrics", METRICS_WEBHOOK).trim().toLowerCase(Locale.ROOT);
+    if (!Set.of(METRICS_WEBHOOK, METRICS_AGGREGATE, METRICS_NONE).contains(batchMetrics)) {
+      throw new IllegalArgumentException(
+          String.format(
+              "batchMetrics for %s must be %s, %s or %s",
+              PROVIDER_ID, METRICS_WEBHOOK, METRICS_AGGREGATE, METRICS_NONE));
+    }
     log.debugf(
-        "batch limits %s, batchThreads %d, batchHttpTimeout %d ms, shutdownDrainTimeout %d ms",
-        batchLimits, batchThreads, batchHttpTimeoutMillis, shutdownDrainTimeout.toMillis());
+        "batch limits %s, batchThreads %d, batchHttpTimeout %d ms, shutdownDrainTimeout %d ms,"
+            + " batchMetrics %s",
+        batchLimits,
+        batchThreads,
+        batchHttpTimeoutMillis,
+        shutdownDrainTimeout.toMillis(),
+        batchMetrics);
 
     exec =
         MoreExecutors.getExitingScheduledExecutorService(
@@ -106,10 +127,26 @@ public class WebhookSenderEventListenerProviderFactory
                 new WebhookSenderEventListenerProvider(sessionFactory, config, oauth2Tokens),
                 batchLimits,
                 batchThreads,
-                batchHttpTimeoutMillis);
+                batchHttpTimeoutMillis,
+                batchMetrics());
       }
       return batcher;
     }
+  }
+
+  /** Micrometer metrics on Keycloak's registry, unless turned off or Micrometer is missing. */
+  private WebhookBatchMetrics batchMetrics() {
+    if (METRICS_NONE.equals(batchMetrics)) return WebhookBatchMetrics.NOOP;
+    try {
+      Class.forName(
+          "io.micrometer.core.instrument.Metrics",
+          false,
+          WebhookSenderEventListenerProviderFactory.class.getClassLoader());
+    } catch (Throwable t) {
+      log.infof("Micrometer not available; webhook batch metrics are off");
+      return WebhookBatchMetrics.NOOP;
+    }
+    return MicrometerWebhookBatchMetrics.global(METRICS_WEBHOOK.equals(batchMetrics));
   }
 
   @Override

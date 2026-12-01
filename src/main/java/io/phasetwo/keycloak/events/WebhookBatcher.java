@@ -94,6 +94,15 @@ public class WebhookBatcher {
       String baseUri,
       long enqueuedNanos) {}
 
+  /**
+   * A snapshot of a queue, or of all of them.
+   *
+   * @param pending events waiting for a batch
+   * @param inFlight events in a batch being sent or waiting to be retried
+   * @param oldestAgeMillis how long the oldest of those has waited; 0 if there are none
+   */
+  record Stats(int pending, int inFlight, long oldestAgeMillis) {}
+
   /** A webhook's queue. Guarded by its own monitor. */
   static final class BatchQueue {
     final String key;
@@ -112,6 +121,10 @@ public class WebhookBatcher {
     boolean retired;
     long overflowDropped;
     long lastOverflowLogNanos;
+    // copies of the state above for metrics, which read them without the lock
+    private volatile int pendingCount;
+    private volatile int inFlightCount;
+    private volatile long oldestNanos;
 
     BatchQueue(String key, String webhookId, String realmName) {
       this.key = key;
@@ -126,6 +139,26 @@ public class WebhookBatcher {
     int outstanding() {
       return pending.size() + (inFlight == null ? 0 : inFlight.size());
     }
+
+    /** Refresh the copies {@link #stats()} reads. Holds this. */
+    void updateStats() {
+      pendingCount = pending.size();
+      inFlightCount = inFlight == null ? 0 : inFlight.size();
+      long oldest = 0;
+      if (inFlight != null && !inFlight.isEmpty()) oldest = inFlight.get(0).enqueuedNanos();
+      Entry head = pending.peekFirst();
+      if (head != null && (oldest == 0 || head.enqueuedNanos() - oldest < 0)) {
+        oldest = head.enqueuedNanos();
+      }
+      oldestNanos = oldest;
+    }
+
+    /** The queue's size and age, without taking the lock. */
+    Stats stats() {
+      long oldest = oldestNanos;
+      long age = oldest == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - oldest);
+      return new Stats(pendingCount, inFlightCount, Math.max(0, age));
+    }
   }
 
   static final int PAYLOAD_TOO_LARGE = 413;
@@ -139,6 +172,7 @@ public class WebhookBatcher {
   private final ScheduledThreadPoolExecutor exec;
   private final ConcurrentHashMap<String, BatchQueue> queues = new ConcurrentHashMap<>();
   private final ScheduledFuture<?> sweeper;
+  private final WebhookBatchMetrics metrics;
 
   private volatile boolean closing;
   private volatile long drainDeadlineNanos;
@@ -154,7 +188,17 @@ public class WebhookBatcher {
       Limits limits,
       int threads,
       int httpTimeoutMillis) {
+    this(sender, limits, threads, httpTimeoutMillis, WebhookBatchMetrics.NOOP);
+  }
+
+  WebhookBatcher(
+      WebhookSenderEventListenerProvider sender,
+      Limits limits,
+      int threads,
+      int httpTimeoutMillis,
+      WebhookBatchMetrics metrics) {
     this.sender = sender;
+    this.metrics = metrics;
     this.limits = limits;
     this.httpTimeoutMillis = httpTimeoutMillis;
     this.exec = new ScheduledThreadPoolExecutor(Math.max(1, threads), daemonThreads());
@@ -162,6 +206,7 @@ public class WebhookBatcher {
     this.sweeper =
         exec.scheduleWithFixedDelay(
             this::retireIdleQueues, SWEEP_MILLIS, SWEEP_MILLIS, TimeUnit.MILLISECONDS);
+    metrics.bind(this);
   }
 
   private static ThreadFactory daemonThreads() {
@@ -202,7 +247,13 @@ public class WebhookBatcher {
     while (true) {
       BatchQueue q =
           queues.computeIfAbsent(
-              key, k -> new BatchQueue(k, destination.webhookId(), event.getRealmName()));
+              key,
+              k -> {
+                BatchQueue created =
+                    new BatchQueue(k, destination.webhookId(), event.getRealmName());
+                metrics.queueCreated(created);
+                return created;
+              });
       synchronized (q) {
         if (q.retired) continue;
         q.lastActivityNanos = entry.enqueuedNanos();
@@ -213,6 +264,7 @@ public class WebhookBatcher {
         } else {
           q.pending.addLast(entry);
           q.pendingBytes += bytes;
+          metrics.enqueued(q);
           maybeFlush(q);
         }
         return;
@@ -227,6 +279,11 @@ public class WebhookBatcher {
 
   /** Send a batch if one is due, otherwise make sure the wait timer is running. Holds q. */
   private void maybeFlush(BatchQueue q) {
+    flushIfDue(q);
+    q.updateStats();
+  }
+
+  private void flushIfDue(BatchQueue q) {
     if (q.inFlight != null || q.pending.isEmpty() || q.retired) return;
     Entry head = q.pending.peekFirst();
     Settings s = head.settings();
@@ -318,6 +375,7 @@ public class WebhookBatcher {
           synchronized (q) {
             returnToFront(q, rest);
             q.inFlight = sending;
+            q.updateStats();
           }
         }
       } catch (Exception e) {
@@ -336,15 +394,21 @@ public class WebhookBatcher {
               KeycloakModelUtils.generateId(),
               head.baseUri());
     }
+    int bytes = task.getPayload().body().length;
+    long start = System.nanoTime();
     try {
       task.setDraining(closing);
       task.setTimeoutMillis(timeoutMillis());
       sender.send(task);
+      metrics.request(q, sending.size(), bytes, System.nanoTime() - start, true);
+      metrics.delivered(q, sending.size());
       log.debugf("Webhook %s: delivered a batch of %d events", q.label(), sending.size());
       complete(q);
     } catch (SenderException e) {
+      metrics.request(q, sending.size(), bytes, System.nanoTime() - start, false);
       onFailure(q, sending, task, e);
     } catch (Throwable t) {
+      metrics.request(q, sending.size(), bytes, System.nanoTime() - start, false);
       log.warnf(t, "Webhook %s: error sending a batch of %d events", q.label(), sending.size());
       dropped(q, sending, DropReason.ERROR, null);
       complete(q);
@@ -418,6 +482,7 @@ public class WebhookBatcher {
   }
 
   private void overflow(BatchQueue q, Entry entry) {
+    metrics.dropped(q, DropReason.OVERFLOW, 1);
     q.overflowDropped++;
     long now = System.nanoTime();
     if (q.lastOverflowLogNanos == 0 || now - q.lastOverflowLogNanos > OVERFLOW_LOG_NANOS) {
@@ -430,6 +495,7 @@ public class WebhookBatcher {
   }
 
   private void dropped(BatchQueue q, List<Entry> entries, DropReason reason, Integer status) {
+    metrics.dropped(q, reason, entries.size());
     if (status != null) {
       log.warnf(
           "Webhook %s: dropped %d event(s) (%s, status %d)",
@@ -447,18 +513,37 @@ public class WebhookBatcher {
 
   /** Forget queues that have been empty for a while. */
   private void retireIdleQueues() {
+    retireIdleQueues(IDLE_RETIRE_NANOS);
+  }
+
+  void retireIdleQueues(long idleNanos) {
     long now = System.nanoTime();
     for (BatchQueue q : queues.values()) {
       synchronized (q) {
         if (q.pending.isEmpty()
             && q.inFlight == null
             && q.timer == null
-            && now - q.lastActivityNanos > IDLE_RETIRE_NANOS) {
+            && now - q.lastActivityNanos >= idleNanos) {
           q.retired = true;
           queues.remove(q.key, q);
+          metrics.queueRetired(q);
         }
       }
     }
+  }
+
+  /** The size and age of all queues, without taking their locks. */
+  Stats stats() {
+    int pending = 0;
+    int inFlight = 0;
+    long oldest = 0;
+    for (BatchQueue q : queues.values()) {
+      Stats s = q.stats();
+      pending += s.pending();
+      inFlight += s.inFlight();
+      oldest = Math.max(oldest, s.oldestAgeMillis());
+    }
+    return new Stats(pending, inFlight, oldest);
   }
 
   /** Events queued or being sent, across all webhooks. */
@@ -511,6 +596,7 @@ public class WebhookBatcher {
       synchronized (q) {
         int left = q.outstanding();
         if (left > 0) {
+          metrics.dropped(q, DropReason.SHUTDOWN, left);
           log.warnf(
               "Webhook %s: %d event(s) not delivered before shutdown (timeout %d ms)",
               q.label(), left, timeout.toMillis());
@@ -518,5 +604,6 @@ public class WebhookBatcher {
       }
     }
     exec.shutdownNow();
+    metrics.close();
   }
 }
