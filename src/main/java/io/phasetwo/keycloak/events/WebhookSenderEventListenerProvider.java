@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -61,8 +62,9 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
   private final WebhookSenderConfig config;
   private final WebhookProvider webhooks;
   private final OAuth2TokenCache oauth2Tokens;
-  // node-wide batcher for webhooks with batching on; null if not available
-  private final WebhookBatcher batcher;
+  // the node-wide batcher for webhooks with batching on, created on first use; null if batching
+  // isn't available, and the supplier returns null once the server is shutting down
+  private final Supplier<WebhookBatcher> batchers;
 
   private final String systemUri;
   private final String systemSecret;
@@ -89,10 +91,10 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
       ScheduledExecutorService exec,
       WebhookSenderConfig config,
       OAuth2TokenCache oauth2Tokens,
-      WebhookBatcher batcher) {
+      Supplier<WebhookBatcher> batchers) {
     super(session, exec);
     this.oauth2Tokens = oauth2Tokens;
-    this.batcher = batcher;
+    this.batchers = batchers;
     this.factory = session.getKeycloakSessionFactory();
     this.runnableTrx = new RunnableTransaction();
     session.getTransactionManager().enlistAfterCompletion(runnableTrx);
@@ -119,7 +121,7 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
     this.factory = factory;
     this.config = config;
     this.oauth2Tokens = oauth2Tokens;
-    this.batcher = null;
+    this.batchers = null;
     this.runnableTrx = null;
     this.webhooks = null;
     this.systemUri = null;
@@ -454,7 +456,11 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
       return;
     }
     WebhookPayloadFormatter formatter = resolved.get();
-    if (batchable && batcher != null && WebhookBatchConfig.isEnabled(taskConfig)) {
+    WebhookBatcher batcher =
+        batchable && batchers != null && WebhookBatchConfig.isEnabled(taskConfig)
+            ? batchers.get()
+            : null;
+    if (batcher != null) {
       WebhookBatcher.Destination destination =
           new WebhookBatcher.Destination(
               webhookId,
@@ -466,7 +472,7 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
               audience,
               payloadFormat,
               taskConfig);
-      if (enqueue(destination, customEvent, formatter)) return;
+      if (enqueue(batcher, destination, customEvent, formatter)) return;
     }
     SenderTask task = new SenderTask(customEvent, getBackOff());
     try {
@@ -514,6 +520,7 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
    * @return true if queued or deliberately dropped; false to send it without batching
    */
   private boolean enqueue(
+      WebhookBatcher batcher,
       WebhookBatcher.Destination destination,
       ExtendedAdminEvent customEvent,
       WebhookPayloadFormatter formatter) {

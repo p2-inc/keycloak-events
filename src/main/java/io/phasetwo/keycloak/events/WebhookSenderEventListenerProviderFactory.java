@@ -31,8 +31,10 @@ public class WebhookSenderEventListenerProviderFactory
   private int batchHttpTimeoutMillis = DEFAULT_BATCH_HTTP_TIMEOUT_MILLIS;
   private Duration shutdownDrainTimeout = Duration.ofMillis(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MILLIS);
 
-  // created in postInit, which has the session factory the batcher's sender needs
+  // created on the first batched event, so servers that don't batch start no threads for it
   private volatile WebhookBatcher batcher;
+  private volatile KeycloakSessionFactory sessionFactory;
+  private volatile boolean closed;
 
   /** Timeout for each phase (connect, pool, read) of an OAuth2 token request. */
   static final Duration OAUTH2_TOKEN_TIMEOUT = Duration.ofSeconds(10);
@@ -47,7 +49,8 @@ public class WebhookSenderEventListenerProviderFactory
 
   @Override
   public WebhookSenderEventListenerProvider create(KeycloakSession session) {
-    return new WebhookSenderEventListenerProvider(session, exec, config, oauth2Tokens, batcher);
+    return new WebhookSenderEventListenerProvider(
+        session, exec, config, oauth2Tokens, this::batcher);
   }
 
   @Override
@@ -88,18 +91,35 @@ public class WebhookSenderEventListenerProviderFactory
 
   @Override
   public void postInit(KeycloakSessionFactory factory) {
-    batcher =
-        new WebhookBatcher(
-            new WebhookSenderEventListenerProvider(factory, config, oauth2Tokens),
-            batchLimits,
-            batchThreads,
-            batchHttpTimeoutMillis);
+    this.sessionFactory = factory;
+  }
+
+  /** The batcher, created on first use. Null once the factory is closed. */
+  WebhookBatcher batcher() {
+    WebhookBatcher b = batcher;
+    if (b != null || closed) return b;
+    synchronized (this) {
+      if (batcher == null && !closed && sessionFactory != null) {
+        log.debug("Starting the webhook batcher");
+        batcher =
+            new WebhookBatcher(
+                new WebhookSenderEventListenerProvider(sessionFactory, config, oauth2Tokens),
+                batchLimits,
+                batchThreads,
+                batchHttpTimeoutMillis);
+      }
+      return batcher;
+    }
   }
 
   @Override
   public void close() {
     try {
-      WebhookBatcher b = batcher;
+      WebhookBatcher b;
+      synchronized (this) {
+        closed = true;
+        b = batcher;
+      }
       if (b != null) {
         log.debug("Draining webhook batches");
         b.shutdown(shutdownDrainTimeout);
