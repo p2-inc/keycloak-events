@@ -128,6 +128,37 @@ public class AzureSentinelPayloadFormatterTest {
     assertThat(cols.get(0), is(Map.of("name", "TimeGenerated", "type", "datetime")));
   }
 
+  static ExtendedAdminEvent withDetails(String id, int detailChars) {
+    ExtendedAdminEvent e = new ExtendedAdminEvent();
+    e.setId(id);
+    e.setType("access.LOGIN");
+    e.setTime(1788355282964L);
+    e.setRealmId("realm-id");
+    e.setDetails(Map.of("big", "x".repeat(detailChars)));
+    return e;
+  }
+
+  @Test
+  public void testOversizedEventLosesDetails() throws Exception {
+    AzureSentinelPayloadFormatter f = new AzureSentinelPayloadFormatter();
+    FormattedPayload p =
+        f.format(
+            List.of(withDetails("e1", AzureSentinelPayloadFormatter.MAX_BODY_BYTES)), Map.of());
+    assertThat(rows(p).get(0), not(hasKey("Details")));
+  }
+
+  @Test
+  public void testOversizedBatchIsLeftForTheBatcherToSplit() throws Exception {
+    AzureSentinelPayloadFormatter f = new AzureSentinelPayloadFormatter();
+    int half = AzureSentinelPayloadFormatter.MAX_BODY_BYTES / 2 + 1;
+    FormattedPayload p =
+        f.format(List.of(withDetails("e1", half), withDetails("e2", half)), Map.of());
+    assertThat(p.body().length > AzureSentinelPayloadFormatter.MAX_BODY_BYTES, is(true));
+    for (Map<String, Object> row : rows(p)) assertThat(row, hasKey("Details"));
+    assertThat(f.maxBatchSize() > 1, is(true));
+    assertThat(f.maxBatchBytes(), is(AzureSentinelPayloadFormatter.MAX_BODY_BYTES));
+  }
+
   @Test
   public void testRetryPolicy() {
     AzureSentinelPayloadFormatter f = new AzureSentinelPayloadFormatter();

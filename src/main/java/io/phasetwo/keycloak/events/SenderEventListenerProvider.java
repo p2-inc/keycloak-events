@@ -7,7 +7,9 @@ import com.google.common.collect.Maps;
 import io.phasetwo.keycloak.config.Configurable;
 import io.phasetwo.keycloak.events.format.FormattedPayload;
 import io.phasetwo.keycloak.events.format.WebhookPayloadFormatter;
+import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
@@ -69,6 +71,13 @@ public abstract class SenderEventListenerProvider implements EventListenerProvid
     private WebhookPayloadFormatter formatter;
     // per-webhook format/auth configuration (may contain credentials). never logged.
     private Map<String, String> config = Map.of();
+    // the events of a batched send, in order; null for a single-event send
+    private List<ExtendedAdminEvent> batch;
+    private String batchId;
+    // connect/read timeout for the request; 0 means none
+    private int timeoutMillis;
+    // set for the final attempts during shutdown, when the database may already be gone
+    private boolean draining;
 
     public SenderTask(Object event, BackOff backOff) {
       this.event = event;
@@ -111,6 +120,35 @@ public abstract class SenderEventListenerProvider implements EventListenerProvid
       this.config = config == null ? Map.of() : config;
     }
 
+    public List<ExtendedAdminEvent> getBatch() {
+      return this.batch;
+    }
+
+    public String getBatchId() {
+      return this.batchId;
+    }
+
+    public void setBatch(String batchId, List<ExtendedAdminEvent> batch) {
+      this.batchId = batchId;
+      this.batch = batch == null ? null : List.copyOf(batch);
+    }
+
+    public int getTimeoutMillis() {
+      return this.timeoutMillis;
+    }
+
+    public void setTimeoutMillis(int timeoutMillis) {
+      this.timeoutMillis = timeoutMillis;
+    }
+
+    public boolean isDraining() {
+      return this.draining;
+    }
+
+    public void setDraining(boolean draining) {
+      this.draining = draining;
+    }
+
     public int getAttempt() {
       return this.attempt;
     }
@@ -128,20 +166,35 @@ public abstract class SenderEventListenerProvider implements EventListenerProvid
   }
 
   class SenderException extends Exception {
+    /** {@link #getStatus()} when the receiver gave no HTTP response. */
+    static final int NO_STATUS = -1;
+
     private final boolean retryable;
+    private final int status;
 
     public SenderException(boolean retryable) {
+      this(retryable, NO_STATUS);
+    }
+
+    public SenderException(boolean retryable, int status) {
       super();
       this.retryable = retryable;
+      this.status = status;
     }
 
     public SenderException(boolean retryable, Throwable cause) {
       super(cause);
       this.retryable = retryable;
+      this.status = NO_STATUS;
     }
 
     public boolean isRetryable() {
       return this.retryable;
+    }
+
+    /** The receiver's non-2xx HTTP status, or {@link #NO_STATUS}. */
+    public int getStatus() {
+      return this.status;
     }
   }
 

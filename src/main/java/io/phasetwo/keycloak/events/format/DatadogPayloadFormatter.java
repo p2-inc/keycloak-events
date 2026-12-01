@@ -40,6 +40,9 @@ public class DatadogPayloadFormatter implements WebhookPayloadFormatter {
   /** Datadog accepts up to 1000 entries per request. */
   static final int MAX_BATCH = 1000;
 
+  /** Datadog accepts up to 5 MB (uncompressed) per request. */
+  static final int MAX_BODY_BYTES = 5_000_000;
+
   /** Status codes Datadog says not to retry as-is: bad payload, bad API key, payload too large. */
   static final Set<Integer> NON_RETRYABLE = Set.of(400, 401, 403, 413);
 
@@ -59,6 +62,11 @@ public class DatadogPayloadFormatter implements WebhookPayloadFormatter {
   @Override
   public int maxBatchSize() {
     return MAX_BATCH;
+  }
+
+  @Override
+  public int maxBatchBytes() {
+    return MAX_BODY_BYTES;
   }
 
   @Override

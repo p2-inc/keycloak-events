@@ -287,8 +287,8 @@ If the token endpoint can't be reached, the send is retried with backoff.
 
 ## Limits
 
-- Each request carries one event.
-- The Logs Ingestion API accepts up to 1 MB per request. A row that would be bigger is sent without its `Details`.
+- Each request carries one event, unless [batching](../webhooks.md#batching) is on. Batching is recommended for busy realms.
+- The Logs Ingestion API accepts up to 1 MB per request. A batch is split to stay under 90% of that unless `batch.maxBytes` says otherwise. A single row that would be bigger is sent without its `Details`.
 - `Representation` is cut to 32,768 characters, well under Log Analytics' 64 KB limit for a string column.
 
 ## Troubleshooting

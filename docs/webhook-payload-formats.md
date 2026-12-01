@@ -16,7 +16,7 @@ Formats are pluggable: other extensions can add their own (see [Writing your own
 - **It changes the request body,** and may add request headers. The same body is what the `hmac` signature and the `bearer` token's body hash are computed over.
 - **It doesn't change which events are sent.** That is still the webhook's `eventTypes`.
 - **It doesn't authenticate the request.** That is the webhook's `authType`. Each vendor guide says which one to use.
-- **It doesn't batch.** Each request carries one event.
+- **It doesn't batch by itself.** Each request carries one event unless the webhook turns on [batching](webhooks.md#batching). The format then decides what a batch looks like and how big it can be.
 - **It doesn't create anything on the receiving platform.** Tables, feeds, API keys and the like are set up there first; each vendor guide has the steps.
 
 ## Choosing a format for a webhook
@@ -57,15 +57,20 @@ A webhook without a `payloadFormat` uses the server default. That is `default` u
   {
     "id": "azure-sentinel",
     "helpText": "Microsoft Sentinel via the Azure Monitor Logs Ingestion API ...",
-    "properties": []
+    "properties": [],
+    "maxBatchSize": 1000,
+    "maxBatchBytes": 1048576
   },
   {
     "id": "default",
     "helpText": "The keycloak-events JSON payload (default).",
-    "properties": []
+    "properties": [],
+    "maxBatchSize": 1000
   }
 ]
 ```
+
+`maxBatchSize` is the most events the format puts in one [batched](webhooks.md#batching) request, and is left out for formats that can't batch. `maxBatchBytes` is the largest body the format allows, and is left out if the format has no limit of its own.
 
 `properties` uses Keycloak's `ConfigPropertyRepresentation` (`name`, `label`, `helpText`, `type`, `defaultValue`, `secret`).
 
@@ -122,6 +127,7 @@ A format is a Keycloak provider for the `webhook-payload-formatter` SPI. These i
 1. Implement `io.phasetwo.keycloak.events.format.WebhookPayloadFormatter`:
    - `format(List<ExtendedAdminEvent> events, Map<String, String> config)` returns a `FormattedPayload`: the body bytes, the content type and any extra headers. `EventView` gives a flat view of an event that hides the differences between user, admin and custom events.
    - Optionally override `isRetryable(int httpStatus)`.
+   - To support [batching](webhooks.md#batching), override `maxBatchSize()` to return more than 1, and `maxBatchBytes()` if the receiver limits the request size. `format` is then called with up to `maxBatchSize()` events. If a batch's body comes out over the limit, it is split and formatted again, so don't trim events to make a batch fit.
 
    A formatter may be called from several threads at once and may be used after the session that created it has closed, so it must not keep state or hold on to the session.
 2. Implement `io.phasetwo.keycloak.events.format.WebhookPayloadFormatterFactory` and register it with `@AutoService(WebhookPayloadFormatterFactory.class)` (or a `META-INF/services` entry). Its `getId()` is the value of `payloadFormat`. Describe your options with `getConfigProperties()`; properties marked secret are masked by the API. Reject bad options in `validateConfig(Map<String, String>)` by throwing `IllegalArgumentException` with a message for the user.

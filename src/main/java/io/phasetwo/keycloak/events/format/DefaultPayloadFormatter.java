@@ -1,5 +1,6 @@
 package io.phasetwo.keycloak.events.format;
 
+import io.phasetwo.keycloak.events.WebhookBatchConfig;
 import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
 import java.io.IOException;
 import java.util.List;
@@ -8,17 +9,29 @@ import org.keycloak.util.JsonSerialization;
 
 /**
  * The historical keycloak-events payload: the event serialized as JSON, exactly as it was before
- * payload formats existed.
+ * payload formats existed. A webhook with batching on gets a JSON array of events instead, even
+ * when a request carries only one.
  */
 public class DefaultPayloadFormatter implements WebhookPayloadFormatter {
+
+  /** Events per request when batching. */
+  static final int MAX_BATCH = 1000;
 
   @Override
   public FormattedPayload format(List<ExtendedAdminEvent> events, Map<String, String> config)
       throws IOException {
-    if (events.size() != 1) {
-      throw new IllegalArgumentException("default format sends exactly one event per request");
+    if (events.isEmpty()) {
+      throw new IllegalArgumentException("no events to format");
     }
-    return formatEvent(events.get(0));
+    if (events.size() == 1 && !WebhookBatchConfig.isEnabled(config)) {
+      return formatEvent(events.get(0));
+    }
+    return FormattedPayload.json(JsonSerialization.writeValueAsString(events));
+  }
+
+  @Override
+  public int maxBatchSize() {
+    return MAX_BATCH;
   }
 
   /**
