@@ -250,6 +250,13 @@
       <version>32.0.0-jre</version>
       <scope>provided</scope>
     </dependency>
+    <!-- provided by Keycloak's Quarkus runtime; the version in Keycloak 26.8's Quarkus BOM -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-core</artifactId>
+      <version>1.16.3</version>
+      <scope>provided</scope>
+    </dependency>
     <dependency>
       <groupId>jakarta.validation</groupId>
       <artifactId>jakarta.validation-api</artifactId>
@@ -317,6 +324,13 @@
       <groupId>ch.qos.logback</groupId>
       <artifactId>logback-classic</artifactId>
       <version>1.5.10</version>
+      <scope>test</scope>
+    </dependency>
+    <!-- renders batch metrics the way Keycloak's /metrics endpoint does -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-registry-prometheus</artifactId>
+      <version>1.16.3</version>
       <scope>test</scope>
     </dependency>
     <dependency>

@@ -1,0 +1,244 @@
+package io.phasetwo.keycloak.events;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
+
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.search.Search;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.prometheusmetrics.PrometheusConfig;
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
+import io.phasetwo.keycloak.Helpers;
+import io.phasetwo.keycloak.RecordingServer;
+import io.phasetwo.keycloak.RecordingServer.Captured;
+import io.phasetwo.keycloak.RecordingServer.Reply;
+import io.phasetwo.keycloak.events.WebhookBatchConfig.Limits;
+import io.phasetwo.keycloak.events.WebhookBatchConfig.Settings;
+import io.phasetwo.keycloak.events.auth.OAuth2TokenCache;
+import io.phasetwo.keycloak.events.format.DefaultPayloadFormatter;
+import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+/** The batcher reports queue sizes, deliveries, drops and requests, per webhook or in total. */
+public class WebhookBatchMetricsTest {
+
+  static final Duration WAIT = Duration.ofSeconds(5);
+  static final String P = MicrometerWebhookBatchMetrics.PREFIX;
+
+  RecordingServer server;
+  int port;
+  MeterRegistry registry;
+  WebhookBatcher batcher;
+  volatile Function<Captured, Reply> responder = c -> Reply.status(202);
+  final DefaultPayloadFormatter formatter = new DefaultPayloadFormatter();
+
+  @BeforeEach
+  void setUp() throws Exception {
+    port = Helpers.nextFreePort(18300, 18400);
+    server = new RecordingServer(port).post("/hook", c -> responder.apply(c)).start();
+    registry = new SimpleMeterRegistry();
+  }
+
+  @AfterEach
+  void tearDown() {
+    if (batcher != null) batcher.shutdown(Duration.ZERO);
+    server.close();
+  }
+
+  void batcher(boolean perWebhook) {
+    WebhookSenderEventListenerProvider sender =
+        new WebhookSenderEventListenerProvider(
+            null, new WebhookSenderConfig(false, false), new OAuth2TokenCache(WAIT));
+    sender.setConfig(Map.of("retry", false));
+    batcher =
+        new WebhookBatcher(
+            sender,
+            Limits.DEFAULT,
+            2,
+            2000,
+            new MicrometerWebhookBatchMetrics(registry, perWebhook));
+  }
+
+  WebhookBatcher.Destination destination(String webhookId) {
+    Map<String, String> config = new HashMap<>(Map.of(WebhookBatchConfig.ENABLED, "true"));
+    return new WebhookBatcher.Destination(
+        webhookId,
+        "realm-id",
+        "http://localhost:" + port + "/hook",
+        null,
+        null,
+        "none",
+        null,
+        null,
+        config);
+  }
+
+  static ExtendedAdminEvent event(int n) {
+    ExtendedAdminEvent e = new ExtendedAdminEvent();
+    e.setId("e" + n);
+    e.setType("access.LOGIN");
+    e.setRealmId("realm-id");
+    e.setRealmName("realm");
+    return e;
+  }
+
+  Search search(String name, String webhook) {
+    Search s = registry.find(P + name);
+    return webhook == null ? s : s.tag("webhook", webhook).tag("realm", "realm");
+  }
+
+  double gauge(String name, String webhook) {
+    return search(name, webhook).gauge().value();
+  }
+
+  double counter(String name, String webhook) {
+    return search(name, webhook).counter().count();
+  }
+
+  void await(java.util.function.BooleanSupplier condition) throws InterruptedException {
+    long deadline = System.nanoTime() + WAIT.toNanos();
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) Thread.sleep(10);
+    assertThat(condition.getAsBoolean(), is(true));
+  }
+
+  @Test
+  public void testPerWebhookMeters() throws Exception {
+    batcher(true);
+    CountDownLatch release = new CountDownLatch(1);
+    responder =
+        c -> {
+          try {
+            release.await(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          return Reply.status(202);
+        };
+    Settings s = new Settings(2, 1_000_000, 200, 3);
+    WebhookBatcher.Destination d = destination("wh-1");
+    // e0, e1 go out together and block; e2-e4 queue; e5 overflows
+    for (int i = 0; i < 6; i++) batcher.enqueue(d, event(i), formatter, s, null);
+    server.await(WAIT, r -> true);
+
+    assertThat(gauge("in.flight", "wh-1"), is(2.0));
+    assertThat(gauge("pending", "wh-1"), is(3.0));
+    assertThat(search("oldest.age", "wh-1").timeGauge(), notNullValue());
+    assertThat(counter("enqueued", "wh-1"), is(5.0));
+    assertThat(search("dropped", "wh-1").tag("reason", "overflow").counter().count(), is(1.0));
+
+    release.countDown();
+    await(() -> counter("delivered", "wh-1") == 5.0);
+    await(() -> gauge("pending", "wh-1") == 0.0 && gauge("in.flight", "wh-1") == 0.0);
+    assertThat(search("request.size", "wh-1").summary().count(), is(3L));
+    assertThat(search("request.size", "wh-1").summary().max(), is(2.0));
+    assertThat(search("request.bytes", "wh-1").summary().totalAmount(), greaterThan(0.0));
+    assertThat(search("request", "wh-1").tag("outcome", "success").timer().count(), is(3L));
+
+    // an idle queue's meters are removed
+    batcher.retireIdleQueues(0);
+    assertThat(registry.find(P + "pending").tag("webhook", "wh-1").gauge(), nullValue());
+    assertThat(registry.find(P + "enqueued").tag("webhook", "wh-1").counter(), nullValue());
+  }
+
+  @Test
+  public void testFailuresAreCounted() throws Exception {
+    batcher(true);
+    responder = c -> Reply.status(500);
+    Settings s = new Settings(10, 1_000_000, 10, 100);
+    batcher.enqueue(destination(null), event(0), formatter, s, null);
+    // retry is off, so the first failure exhausts the retries
+    await(
+        () -> {
+          var c =
+              registry
+                  .find(P + "dropped")
+                  .tag("webhook", MicrometerWebhookBatchMetrics.CATCH_ALL)
+                  .tag("reason", "retries_exhausted")
+                  .counter();
+          return c != null && c.count() == 1.0;
+        });
+    assertThat(
+        registry
+            .find(P + "request")
+            .tag("webhook", MicrometerWebhookBatchMetrics.CATCH_ALL)
+            .tag("outcome", "failure")
+            .timer()
+            .count(),
+        is(1L));
+  }
+
+  @Test
+  public void testPrometheusNames() throws Exception {
+    PrometheusMeterRegistry prometheus = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+    registry = prometheus;
+    batcher(true);
+    batcher.enqueue(
+        destination("wh-1"), event(0), formatter, new Settings(1, 1_000_000, 10, 100), null);
+    await(() -> counter("delivered", "wh-1") == 1.0);
+    String scrape = prometheus.scrape();
+    for (String name :
+        List.of(
+            "phasetwo_webhook_batch_pending_events{realm=\"realm\",webhook=\"wh-1\"}",
+            "phasetwo_webhook_batch_in_flight_events{",
+            "phasetwo_webhook_batch_oldest_age_seconds{",
+            "phasetwo_webhook_batch_enqueued_events_total{",
+            "phasetwo_webhook_batch_delivered_events_total{",
+            "phasetwo_webhook_batch_dropped_events_total{realm=\"realm\",reason=\"overflow\",",
+            "phasetwo_webhook_batch_request_size_events_count{",
+            "phasetwo_webhook_batch_request_bytes_sum{",
+            "phasetwo_webhook_batch_request_seconds_count{outcome=\"success\",realm=\"realm\",")) {
+      assertThat(name, scrape.contains(name), is(true));
+    }
+  }
+
+  @Test
+  public void testAggregateMeters() throws Exception {
+    batcher(false);
+    Settings s = new Settings(10, 1_000_000, 60_000, 100);
+    batcher.enqueue(destination("wh-a"), event(0), formatter, s, null);
+    batcher.enqueue(destination("wh-b"), event(1), formatter, s, null);
+    batcher.enqueue(destination("wh-b"), event(2), formatter, s, null);
+
+    assertThat(gauge("pending", null), is(3.0));
+    assertThat(counter("enqueued", null), is(3.0));
+    // no per-webhook tags
+    assertThat(registry.find(P + "pending").tagKeys("webhook").gauge(), nullValue());
+  }
+
+  @Test
+  public void testShutdownCountsLossAndRemovesMeters() throws Exception {
+    batcher(true);
+    CountDownLatch release = new CountDownLatch(1);
+    responder =
+        c -> {
+          try {
+            release.await(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          return Reply.status(202);
+        };
+    Settings s = new Settings(1, 1_000_000, 60_000, 100);
+    WebhookBatcher.Destination d = destination("wh-1");
+    for (int i = 0; i < 3; i++) batcher.enqueue(d, event(i), formatter, s, null);
+    var dropped = search("dropped", "wh-1").tag("reason", "shutdown").counter();
+    batcher.shutdown(Duration.ofMillis(200));
+    release.countDown();
+    assertThat(dropped.count(), is(3.0));
+    assertThat(registry.getMeters(), empty());
+    batcher = null;
+  }
+}

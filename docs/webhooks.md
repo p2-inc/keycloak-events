@@ -245,8 +245,38 @@ These options apply to every webhook with batching on. The per-webhook values ar
 | `batchThreads` | `--spi-events-listener-ext-event-webhook-batch-threads` | Number of CPUs | How many batches can be sent at once, across all webhooks |
 | `batchHttpTimeout` | `--spi-events-listener-ext-event-webhook-batch-http-timeout` | `30000` | Connect and read timeout of each batch request, in milliseconds |
 | `shutdownDrainTimeout` | `--spi-events-listener-ext-event-webhook-shutdown-drain-timeout` | `10000` | How long shutdown waits for queued events to be sent, in milliseconds |
+| `batchMetrics` | `--spi-events-listener-ext-event-webhook-batch-metrics` | `webhook` | `webhook` for [metrics](#metrics) per webhook, `aggregate` for one set covering all webhooks, or `none` |
 
 As environment variables, they are `KC_SPI_EVENTS_LISTENER_EXT_EVENT_WEBHOOK_BATCH_MAX_EVENTS` and so on.
+
+### Metrics
+
+With Keycloak's metrics turned on (`--metrics-enabled=true`), batching is reported on the management interface's `/metrics` endpoint, next to Keycloak's own metrics. Webhooks without batching aren't included.
+
+Each metric has the labels `webhook` (the webhook id, or `catch-all`) and `realm` (the realm name). With `batchMetrics=aggregate`, they have neither and cover every webhook on the node.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `phasetwo_webhook_batch_pending_events` | Gauge | Events waiting for a batch |
+| `phasetwo_webhook_batch_in_flight_events` | Gauge | Events in a batch being sent or waiting to be retried |
+| `phasetwo_webhook_batch_oldest_age_seconds` | Gauge | How long the oldest undelivered event has waited. With `aggregate`, the oldest across all webhooks. |
+| `phasetwo_webhook_batch_enqueued_events_total` | Counter | Events queued |
+| `phasetwo_webhook_batch_delivered_events_total` | Counter | Events in batches the receiver accepted |
+| `phasetwo_webhook_batch_dropped_events_total` | Counter | Events dropped, with a `reason` label: `overflow` (the queue was full), `rejected` (a status that isn't retried), `retries_exhausted`, `format_error`, `shutdown` (not delivered before the drain timeout) or `error` |
+| `phasetwo_webhook_batch_request_size_events` | Summary | Events per request |
+| `phasetwo_webhook_batch_request_bytes` | Summary | Request body size |
+| `phasetwo_webhook_batch_request_seconds` | Timer | Request duration, with an `outcome` label of `success` or `failure`. Every attempt counts, retries included. |
+
+The metrics are per node: in a cluster, add them up across nodes. A webhook's metrics are removed after its queue has been idle for 5 minutes, so its counters start again from zero when it next gets events. Prometheus treats that as a counter reset.
+
+A webhook's undelivered events are `pending + in_flight`. To be alerted when a receiver falls behind or drops events:
+
+```
+phasetwo_webhook_batch_oldest_age_seconds > 300
+increase(phasetwo_webhook_batch_dropped_events_total[5m]) > 0
+```
+
+On a server with many batching webhooks, `batchMetrics=aggregate` keeps the number of time series small.
 
 ## Recording what was sent
 
