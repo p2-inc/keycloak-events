@@ -8,6 +8,7 @@ By default a [webhook](webhooks.md) posts the keycloak-events JSON representatio
 | `azure-sentinel` | Microsoft Sentinel, through the Azure Monitor Logs Ingestion API | [Microsoft Sentinel](payload-formats/azure-sentinel.md) |
 | `datadog` | Datadog Logs and Cloud SIEM, through the Logs HTTP intake | [Datadog](payload-formats/datadog.md) |
 | `google-secops` | Google Security Operations, through a webhook feed with the Keycloak log type | [Google SecOps](payload-formats/google-secops.md) |
+| `splunk-hec` | Splunk and HEC-compatible receivers, through the HTTP Event Collector | [Splunk HEC](payload-formats/splunk-hec.md) |
 
 Formats are pluggable: other extensions can add their own (see [Writing your own format](#writing-your-own-format)). `GET /auth/realms/:realm/webhooks/formats` lists the formats installed on a server.
 

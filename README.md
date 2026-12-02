@@ -26,7 +26,7 @@ Event listeners and utilities for Keycloak: send events to webhooks and SIEM pla
 | Feature | What it does | Guide |
 | --- | --- | --- |
 | Webhooks | Sends user and admin events to HTTP endpoints you subscribe through a REST API, filtered by event type, with signing, retries and optional delivery history | [Webhooks](docs/webhooks.md) |
-| Payload formats | Sends webhook events to Microsoft Sentinel, Datadog and Google SecOps in the shape each platform's ingestion API expects. You can add your own formats. | [Payload formats](docs/webhook-payload-formats.md) |
+| Payload formats | Sends webhook events to Microsoft Sentinel, Datadog, Google SecOps and Splunk (or any HEC-compatible receiver) in the shape each platform's ingestion API expects. You can add your own formats. | [Payload formats](docs/webhook-payload-formats.md) |
 | Publishing events | A REST endpoint for your application's own events, which are delivered to the same webhooks | [Publishing your own events](docs/publishing-events.md) |
 | HTTP sender | Posts every event in a realm to one URL, with optional HMAC signing and retries | [HTTP sender](docs/http-sender.md) |
 | Script listener | Runs JavaScript you provide for each event | [Script event listener](docs/script-listener.md) |
@@ -34,7 +34,7 @@ Event listeners and utilities for Keycloak: send events to webhooks and SIEM pla
 | User change listener | A base class for running code when a user is added or removed | [User change listener](docs/user-change-listener.md) |
 | Listener configuration | Per-realm configuration from realm attributes, and several instances of one listener, for these listeners and your own | [Configuring event listeners](docs/configuration.md) |
 
-SIEM guides: [Microsoft Sentinel](docs/payload-formats/azure-sentinel.md), [Datadog](docs/payload-formats/datadog.md), [Google SecOps](docs/payload-formats/google-secops.md).
+SIEM guides: [Microsoft Sentinel](docs/payload-formats/azure-sentinel.md), [Datadog](docs/payload-formats/datadog.md), [Google SecOps](docs/payload-formats/google-secops.md), [Splunk HEC](docs/payload-formats/splunk-hec.md).
 
 ## Quick start
 
