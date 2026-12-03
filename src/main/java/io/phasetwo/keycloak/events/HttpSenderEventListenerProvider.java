@@ -219,6 +219,13 @@ public class HttpSenderEventListenerProvider extends SenderEventListenerProvider
           LegacySimpleHttp.doPost(targetUri, http).entity(new ByteArrayEntity(payload.body()));
       request.header(HttpHeaders.CONTENT_TYPE, payload.contentType());
       payload.headers().forEach(request::header);
+      int timeout = task.getTimeoutMillis();
+      if (timeout > 0) {
+        request
+            .connectTimeoutMillis(timeout)
+            .connectionRequestTimeoutMillis(timeout)
+            .socketTimeOutMillis(timeout);
+      }
       if (authDecorator != null) {
         authDecorator.accept(request);
       }
@@ -230,7 +237,7 @@ public class HttpSenderEventListenerProvider extends SenderEventListenerProvider
         log.warnf("Sending failure for %s (Server response:%d) - %s", targetUri, status, task);
         onFailureStatus(task, status);
         WebhookPayloadFormatter formatter = task.getFormatter();
-        throw new SenderException(formatter == null || formatter.isRetryable(status));
+        throw new SenderException(formatter == null || formatter.isRetryable(status), status);
       }
     } catch (SenderException se) {
       // rethrow existing SenderException
