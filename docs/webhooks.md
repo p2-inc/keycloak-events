@@ -156,6 +156,7 @@ A payload format changes what a webhook posts, so that events can go straight to
 - [Microsoft Sentinel](payload-formats/azure-sentinel.md) (`azure-sentinel`)
 - [Datadog](payload-formats/datadog.md) (`datadog`)
 - [Google SecOps](payload-formats/google-secops.md) (`google-secops`)
+- [Splunk HEC](payload-formats/splunk-hec.md) (`splunk-hec`)
 
 ## Delivery and retries
 
