@@ -10,7 +10,7 @@ User events and admin events are sent in one unified format, told apart by a pre
 - **They retry failed sends,** with exponential backoff, for up to 15 minutes. After that the send is dropped.
 - **They don't guarantee delivery.** Sends and their retries are queued in memory. If Keycloak stops while a send is pending, it is lost.
 - **They don't guarantee order.** Sends run on a thread pool, and a retried event can arrive after a later one.
-- **They don't batch.** Each request carries one event.
+- **They don't batch unless asked to.** Each request carries one event, unless the webhook turns on [batching](#batching).
 - **They don't require events to be saved in the realm.** Events are sent whether or not **Save events** is on. Only [delivery history](#storing-webhook-events-and-sends) needs it.
 
 ## Enable webhooks
@@ -170,6 +170,85 @@ A receiver should answer `2xx` straight away and do its work afterwards. Any oth
 
 Payload formats can mark some responses as not worth retrying, such as a rejected API key. The page for each format lists them.
 
+## Batching
+
+A webhook can send its events in batches: several events per request, as SIEM and log ingestion APIs prefer. Batching is off by default, and webhooks that don't turn it on work exactly as before.
+
+Turn it on with `batch.*` entries in the webhook's `config`:
+
+| `config` key | Default | Description |
+| --- | --- | --- |
+| `batch.enabled` | `false` | `true` to send events in batches |
+| `batch.maxEvents` | `100` | The most events in one request |
+| `batch.maxBytes` | 90% of the format's limit | The largest request body, in bytes |
+| `batch.maxWaitMs` | `5000` | The longest an event waits for its batch to fill, in milliseconds. At most `300000`. |
+| `batch.maxQueued` | `10000` | The most events waiting for this webhook on each Keycloak node. Events beyond this are dropped. |
+
+```json
+{
+  "enabled": true,
+  "url": "https://http-intake.logs.datadoghq.com/api/v2/logs",
+  "eventTypes": ["access.*", "admin.*"],
+  "payloadFormat": "datadog",
+  "authType": "headers",
+  "config": {
+    "header.DD-API-KEY": "<api-key>",
+    "batch.enabled": "true",
+    "batch.maxEvents": "500",
+    "batch.maxWaitMs": "10000"
+  }
+}
+```
+
+A batch is sent as soon as it has `batch.maxEvents` events or `batch.maxBytes` bytes, or when its oldest event has waited `batch.maxWaitMs`.
+
+The [payload format](webhook-payload-formats.md) decides what a batch looks like and how big it can be. `GET /auth/realms/:realm/webhooks/formats` lists each format's `maxBatchSize` and `maxBatchBytes`.
+
+| Format | Batch body | Most events | Largest body |
+| --- | --- | --- | --- |
+| `default` | A JSON array of events. With batching on, the body is an array even when it holds one event. | 1,000 | No limit of its own |
+| `datadog` | The usual JSON array, with more entries | 1,000 | 5 MB |
+| `azure-sentinel` | The usual JSON array, with more rows | 1,000 | 1 MB |
+| `google-secops` | Can't batch | | |
+
+Creating or updating a webhook returns `400` if a `batch.*` entry is unknown or invalid, if a value is over the format's limit, or if batching is turned on for a format that can't batch.
+
+### How batches are delivered
+
+- **One request at a time per webhook.** A webhook's next batch waits until the current one is delivered or given up, so a webhook's events arrive in order. Unbatched webhooks are not held up: batches are sent on their own threads.
+- **A failed batch is retried as a whole,** with the same backoff as other sends, and the events queued behind it wait. A batch is also retried when the receiver doesn't respond at all, such as on a timeout.
+- **A batch is all or nothing.** If the receiver rejects it with a status the format doesn't retry, every event in it is dropped. If the receiver accepts it but the response is lost, the retry sends every event again.
+- **A batch that is too large is split.** A body over `batch.maxBytes` is split before it is sent. If the receiver answers `413`, the batch is sent again as two halves, and the webhook's batches stay smaller until its queue empties.
+- **The queue is bounded.** While a receiver is down, events queue in memory up to `batch.maxQueued`. After that, new events are dropped and a warning is logged at most once a minute.
+- **Each Keycloak node batches its own events.** In a cluster, each node has its own queue for each webhook, so a receiver gets batches from every node.
+- **Resends aren't batched.** Resending a stored send posts that one event straight away. With the `default` format it is still sent as an array of one.
+
+### Shutdown
+
+When Keycloak shuts down, queued events are sent at once, without waiting for their batches to fill, and a batch waiting to be retried gets one last try. Keycloak waits for this at most `shutdownDrainTimeout` (10 seconds by default). Anything not delivered by then is logged as a warning with the number of events lost, and dropped.
+
+This is best effort:
+
+- **Events sent while draining aren't stored** in the delivery history, as the database may already be closed. They are still logged when `logWebhookEvents` is on.
+- **A crash or forced kill loses what is queued:** up to `batch.maxWaitMs` of events for each webhook, plus anything waiting to be retried.
+- **Give Keycloak time to drain.** On Kubernetes, `terminationGracePeriodSeconds` should be longer than `shutdownDrainTimeout` plus Keycloak's own shutdown.
+- **`bearer` webhooks may not drain,** as signing the token needs the realm's keys from the database.
+
+### Server options
+
+These options apply to every webhook with batching on. The per-webhook values are capped by them.
+
+| Option | CLI option | Default | Description |
+| --- | --- | --- | --- |
+| `batchMaxEvents` | `--spi-events-listener-ext-event-webhook-batch-max-events` | `1000` | The highest `batch.maxEvents` |
+| `batchMaxBytes` | `--spi-events-listener-ext-event-webhook-batch-max-bytes` | `5242880` | The highest `batch.maxBytes` |
+| `batchMaxQueued` | `--spi-events-listener-ext-event-webhook-batch-max-queued` | `100000` | The highest `batch.maxQueued` |
+| `batchThreads` | `--spi-events-listener-ext-event-webhook-batch-threads` | Number of CPUs | How many batches can be sent at once, across all webhooks |
+| `batchHttpTimeout` | `--spi-events-listener-ext-event-webhook-batch-http-timeout` | `30000` | Connect and read timeout of each batch request, in milliseconds |
+| `shutdownDrainTimeout` | `--spi-events-listener-ext-event-webhook-shutdown-drain-timeout` | `10000` | How long shutdown waits for queued events to be sent, in milliseconds |
+
+As environment variables, they are `KC_SPI_EVENTS_LISTENER_EXT_EVENT_WEBHOOK_BATCH_MAX_EVENTS` and so on.
+
 ## Recording what was sent
 
 Two server options record each send attempt. They are independent of each other, and both are off by default.
@@ -178,6 +257,8 @@ Two server options record each send attempt. They are independent of each other,
 | --- | --- | --- | --- |
 | `storeWebhookEvents` | `--spi-events-listener-ext-event-webhook-store-webhook-events=true` | `KC_SPI_EVENTS_LISTENER_EXT_EVENT_WEBHOOK_STORE_WEBHOOK_EVENTS=true` | Saves events and send attempts to the database, and turns on the delivery history endpoints |
 | `logWebhookEvents` | `--spi-events-listener-ext-event-webhook-log-webhook-events=true` | `KC_SPI_EVENTS_LISTENER_EXT_EVENT_WEBHOOK_LOG_WEBHOOK_EVENTS=true` | Writes a log message for each send attempt |
+
+For a batch, each event gets its own send record with the batch's status, and one log message is written for the whole batch.
 
 Neither option records:
 
@@ -209,14 +290,16 @@ The details are in the logging [MDC](https://docs.jboss.org/jbosslogging/latest/
 
 | Key | Value |
 | --- | --- |
-| `webhook.eventType` | `USER` or `ADMIN` |
-| `webhook.eventId` | The id of the Keycloak event |
+| `webhook.eventType` | `USER` or `ADMIN`. Not logged for batches. |
+| `webhook.eventId` | The id of the Keycloak event. Not logged for batches. |
 | `webhook.webhookId` | The id of the webhook |
-| `webhook.sendId` | The id of this send. It matches the `uid` in the payload. |
+| `webhook.sendId` | The id of this send. It matches the `uid` in the payload. Not logged for batches. |
 | `webhook.status` | The HTTP status the receiver returned |
 | `webhook.retryNum` | The attempt number: `1` for the first try, one more for each retry |
 | `webhook.sentAt` | When the response was received, in epoch milliseconds |
-| `webhook.rawPayload` | The body that was posted |
+| `webhook.rawPayload` | The body that was posted. Not logged for batches. |
+| `webhook.batchId` | The id of the batch, for a batched send. It stays the same across retries. |
+| `webhook.batchSize` | The number of events in the batch, for a batched send |
 
 To set the logger's level, configure it like any other log category:
 
@@ -238,7 +321,7 @@ It is configured with environment variables:
 | `WEBHOOK_ALGORITHM` | The signing algorithm for `hmac` or `bearer` |
 | `WEBHOOK_AUDIENCE` | The token audience for `bearer` |
 | `WEBHOOK_FORMAT` | A [payload format](webhook-payload-formats.md) id |
-| `WEBHOOK_CONFIG` | The webhook `config`, as a JSON object of string values |
+| `WEBHOOK_CONFIG` | The webhook `config`, as a JSON object of string values. Include the `batch.*` entries to turn on [batching](#batching). An invalid batch config is logged and the webhook sends without batching. |
 
 For example, signed with a shared secret:
 
@@ -256,3 +339,5 @@ WEBHOOK_AUDIENCE=https://receiver.example.com
 ```
 
 The `ext-event-webhook` listener must still be enabled in each realm whose events should be sent.
+
+With batching on, the catch-all webhook batches each realm's events separately.

@@ -1,8 +1,10 @@
 package io.phasetwo.keycloak.resources;
 
+import io.phasetwo.keycloak.events.WebhookBatchConfig;
 import io.phasetwo.keycloak.events.WebhookConfig;
 import io.phasetwo.keycloak.events.WebhookSenderEventListenerProvider;
 import io.phasetwo.keycloak.events.format.PayloadFormats;
+import io.phasetwo.keycloak.events.format.WebhookPayloadFormatter;
 import io.phasetwo.keycloak.events.format.WebhookPayloadFormatterFactory;
 import io.phasetwo.keycloak.model.KeycloakEventType;
 import io.phasetwo.keycloak.model.WebhookEventModel;
@@ -155,11 +157,32 @@ public class WebhooksResource extends AbstractAdminResource {
                 PayloadFormatRepresentation.builder()
                     .id(f.getId())
                     .helpText(f.getHelpText())
+                    .maxBatchSize(maxBatchSize(f.getId()))
+                    .maxBatchBytes(maxBatchBytes(f.getId()))
                     .properties(
                         f.getConfigProperties().stream()
                             .map(ModelToRepresentation::toRepresentation)
                             .toList())
                     .build());
+  }
+
+  /** The most events a format puts in one request; null if it can't batch. */
+  private Integer maxBatchSize(String formatId) {
+    return new PayloadFormats(session)
+        .formatter(formatId)
+        .map(WebhookPayloadFormatter::maxBatchSize)
+        .filter(n -> n > 1)
+        .orElse(null);
+  }
+
+  /** The largest request a format allows, if it has a limit of its own. */
+  private Integer maxBatchBytes(String formatId) {
+    return new PayloadFormats(session)
+        .formatter(formatId)
+        .filter(f -> f.maxBatchSize() > 1)
+        .map(WebhookPayloadFormatter::maxBatchBytes)
+        .filter(n -> n < Integer.MAX_VALUE)
+        .orElse(null);
   }
 
   @GET
@@ -339,8 +362,11 @@ public class WebhooksResource extends AbstractAdminResource {
     WebhookConfig config = new WebhookConfig(w.getConfig()).merge(rep.getConfig());
     // validate before changing anything
     try {
-      new PayloadFormats(session).validate(payloadFormat, config.asMap());
+      PayloadFormats formats = new PayloadFormats(session);
+      formats.validate(payloadFormat, config.asMap());
       config.validateFor(authType);
+      WebhookBatchConfig.validate(
+          config.asMap(), payloadFormat, formats.formatter(payloadFormat).orElse(null));
     } catch (IllegalArgumentException e) {
       throw new BadRequestException(e.getMessage());
     }

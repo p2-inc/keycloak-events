@@ -86,7 +86,12 @@ public class WebhookFormatConfigTest extends AbstractResourceTest {
             .auth(token())
             .asJson(new TypeReference<List<Map<String, Object>>>() {});
     assertThat(formats.stream().map(f -> f.get("id")).toList(), hasItem("default"));
-    assertThat(formats.get(0).keySet(), is(Set.of("id", "helpText", "properties")));
+    for (Map<String, Object> f : formats) {
+      assertThat(f.keySet().containsAll(Set.of("id", "helpText", "properties")), is(true));
+      // the batch limits are left out when a format has none
+      Set<String> known = Set.of("id", "helpText", "properties", "maxBatchSize", "maxBatchBytes");
+      assertThat(known.containsAll(f.keySet()), is(true));
+    }
   }
 
   @Test

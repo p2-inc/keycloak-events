@@ -3,6 +3,7 @@ package io.phasetwo.keycloak.events;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.google.common.base.Strings;
 import io.phasetwo.keycloak.events.auth.OAuth2TokenCache;
+import io.phasetwo.keycloak.events.format.FormattedPayload;
 import io.phasetwo.keycloak.events.format.PayloadFormats;
 import io.phasetwo.keycloak.events.format.WebhookPayloadFormatter;
 import io.phasetwo.keycloak.model.KeycloakEventType;
@@ -18,9 +19,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -59,6 +62,9 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
   private final WebhookSenderConfig config;
   private final WebhookProvider webhooks;
   private final OAuth2TokenCache oauth2Tokens;
+  // the node-wide batcher for webhooks with batching on, created on first use; null if batching
+  // isn't available, and the supplier returns null once the server is shutting down
+  private final Supplier<WebhookBatcher> batchers;
 
   private final String systemUri;
   private final String systemSecret;
@@ -77,8 +83,18 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
       ScheduledExecutorService exec,
       WebhookSenderConfig config,
       OAuth2TokenCache oauth2Tokens) {
+    this(session, exec, config, oauth2Tokens, null);
+  }
+
+  public WebhookSenderEventListenerProvider(
+      KeycloakSession session,
+      ScheduledExecutorService exec,
+      WebhookSenderConfig config,
+      OAuth2TokenCache oauth2Tokens,
+      Supplier<WebhookBatcher> batchers) {
     super(session, exec);
     this.oauth2Tokens = oauth2Tokens;
+    this.batchers = batchers;
     this.factory = session.getKeycloakSessionFactory();
     this.runnableTrx = new RunnableTransaction();
     session.getTransactionManager().enlistAfterCompletion(runnableTrx);
@@ -93,6 +109,29 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
     this.contextBaseUri = captureBaseUri(session);
     this.config = config;
     this.webhooks = session.getProvider(WebhookProvider.class);
+  }
+
+  /**
+   * A sender with no session, for {@link WebhookBatcher}. It only sends tasks built with {@link
+   * #batchTask}; it doesn't listen for events.
+   */
+  WebhookSenderEventListenerProvider(
+      KeycloakSessionFactory factory, WebhookSenderConfig config, OAuth2TokenCache oauth2Tokens) {
+    super(null, null);
+    this.factory = factory;
+    this.config = config;
+    this.oauth2Tokens = oauth2Tokens;
+    this.batchers = null;
+    this.runnableTrx = null;
+    this.webhooks = null;
+    this.systemUri = null;
+    this.systemSecret = null;
+    this.systemAlgorithm = null;
+    this.systemAuthType = null;
+    this.systemAudience = null;
+    this.systemFormat = null;
+    this.systemConfig = Map.of();
+    this.contextBaseUri = null;
   }
 
   /** Parse the catch-all webhook's {@code WEBHOOK_CONFIG} JSON object of string values. */
@@ -213,7 +252,7 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
                     customEvent.setUid(KeycloakModelUtils.generateId());
                     log.tracef("Got custom event with UID %s", customEvent.getUid());
                     if (!enabledFor(w, customEvent)) return;
-                    schedule(session, w, customEvent);
+                    schedule(session, w, customEvent, true);
                   });
           // for system owner catch-all
           if (!Strings.isNullOrEmpty(systemUri)) {
@@ -221,6 +260,7 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
             customEvent.setUid(KeycloakModelUtils.generateId());
             schedule(
                 session,
+                true,
                 null,
                 customEvent,
                 systemUri,
@@ -238,6 +278,10 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
   protected synchronized void afterSend(final SenderTask task, final int httpStatus) {
     final String webhookId = task.getProperties().get("webhookId");
     if (webhookId == null) return;
+    if (task.getBatch() != null) {
+      afterBatchSend(task, webhookId, httpStatus);
+      return;
+    }
     final ExtendedAdminEvent customEvent = (ExtendedAdminEvent) task.getEvent();
     final KeycloakEventType eventType = KeycloakEventType.fromTypeString(customEvent.getType());
     if (!eventType.keycloakNative()) {
@@ -255,6 +299,45 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
     }
   }
 
+  /**
+   * Record a batched send: a send row for each event, all with the batch's status, and one log
+   * message for the batch. Nothing is stored while draining at shutdown.
+   */
+  private void afterBatchSend(final SenderTask task, final String webhookId, final int httpStatus) {
+    final List<ExtendedAdminEvent> events =
+        task.getBatch().stream()
+            .filter(e -> KeycloakEventType.fromTypeString(e.getType()).keycloakNative())
+            .toList();
+    if (events.isEmpty()) {
+      log.tracef("No Keycloak events in batch %s. Skipping send storage.", task.getBatchId());
+      return;
+    }
+    final Date sentAt = new Date();
+    if (config.shouldStoreWebhookEvents() && !task.isDraining()) {
+      try {
+        KeycloakModelUtils.runJobInTransaction(
+            factory,
+            (session) -> {
+              for (ExtendedAdminEvent e : events) {
+                storeWebhookSend(session, e, webhookId, httpStatus, sentAt);
+              }
+            });
+      } catch (Exception e) {
+        log.warnf(e, "Unable to store sends of webhook batch %s", task.getBatchId());
+      }
+    }
+    if (config.shouldLogWebhookEvents()) {
+      FlatWebhook flat =
+          new FlatWebhook(
+              null, null, webhookId, null, httpStatus, task.getAttempt(), sentAt.getTime(), null);
+      flat.setBatchId(task.getBatchId());
+      flat.setBatchSize(task.getBatch().size());
+      try (LogContext ctx = LogContext.with(flat, MDC_KEY_PREFIX)) {
+        WEBHOOK_SEND_LOGGER.info(LOG_MESSAGE);
+      }
+    }
+  }
+
   private void storeWebhookSend(
       final SenderTask task,
       final ExtendedAdminEvent customEvent,
@@ -263,31 +346,40 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
       final Date sentAt) {
     KeycloakModelUtils.runJobInTransaction(
         factory,
-        (session) -> {
-          RealmModel realm = session.realms().getRealm(customEvent.getRealmId());
-          WebhookProvider webhooks = session.getProvider(WebhookProvider.class);
-          WebhookModel webhook = webhooks.getWebhookById(realm, webhookId);
-          WebhookEventModel event =
-              webhooks.getEvent(
-                  realm,
-                  KeycloakEventType.fromTypeString(customEvent.getType()),
-                  customEvent.getId());
-          if (event == null) {
-            log.tracef(
-                "No event for [%s] %s. Skipping send storage.",
-                customEvent.getType(), customEvent.getId());
-          } else {
-            // look it up first, as we might be here for a retry/resend
-            WebhookSendModel webhookSend = webhooks.getSendById(realm, customEvent.getUid());
-            if (webhookSend == null) {
-              webhookSend =
-                  webhooks.storeSend(webhook, event, customEvent.getUid(), customEvent.getType());
-            }
-            webhookSend.setStatus(httpStatus);
-            webhookSend.incrementRetries();
-            webhookSend.setSentAt(sentAt);
-          }
-        });
+        (session) -> storeWebhookSend(session, customEvent, webhookId, httpStatus, sentAt));
+  }
+
+  private static void storeWebhookSend(
+      final KeycloakSession session,
+      final ExtendedAdminEvent customEvent,
+      final String webhookId,
+      final int httpStatus,
+      final Date sentAt) {
+    RealmModel realm = session.realms().getRealm(customEvent.getRealmId());
+    WebhookProvider webhooks = session.getProvider(WebhookProvider.class);
+    WebhookModel webhook = webhooks.getWebhookById(realm, webhookId);
+    if (webhook == null) {
+      log.tracef("Webhook %s no longer exists. Skipping send storage.", webhookId);
+      return;
+    }
+    WebhookEventModel event =
+        webhooks.getEvent(
+            realm, KeycloakEventType.fromTypeString(customEvent.getType()), customEvent.getId());
+    if (event == null) {
+      log.tracef(
+          "No event for [%s] %s. Skipping send storage.",
+          customEvent.getType(), customEvent.getId());
+    } else {
+      // look it up first, as we might be here for a retry/resend
+      WebhookSendModel webhookSend = webhooks.getSendById(realm, customEvent.getUid());
+      if (webhookSend == null) {
+        webhookSend =
+            webhooks.storeSend(webhook, event, customEvent.getUid(), customEvent.getType());
+      }
+      webhookSend.setStatus(httpStatus);
+      webhookSend.incrementRetries();
+      webhookSend.setSentAt(sentAt);
+    }
   }
 
   private void logWebhookSend(
@@ -318,14 +410,19 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
     }
   }
 
+  /** Send an event to a webhook right away, without batching. Used to resend a stored send. */
   public void schedule(WebhookModel webhook, ExtendedAdminEvent customEvent) {
-    schedule(session, webhook, customEvent);
+    schedule(session, webhook, customEvent, false);
   }
 
   private void schedule(
-      KeycloakSession session, WebhookModel webhook, ExtendedAdminEvent customEvent) {
+      KeycloakSession session,
+      WebhookModel webhook,
+      ExtendedAdminEvent customEvent,
+      boolean batchable) {
     schedule(
         session,
+        batchable,
         webhook.getId(),
         customEvent,
         webhook.getUrl(),
@@ -339,6 +436,7 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
 
   private void schedule(
       KeycloakSession session,
+      boolean batchable,
       String webhookId,
       ExtendedAdminEvent customEvent,
       String url,
@@ -348,7 +446,6 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
       String audience,
       String payloadFormat,
       Map<String, String> webhookConfig) {
-    SenderTask task = new SenderTask(customEvent, getBackOff());
     Map<String, String> taskConfig = webhookConfig == null ? Map.of() : Map.copyOf(webhookConfig);
     Optional<WebhookPayloadFormatter> resolved =
         new PayloadFormats(session).formatter(payloadFormat);
@@ -359,6 +456,25 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
       return;
     }
     WebhookPayloadFormatter formatter = resolved.get();
+    WebhookBatcher batcher =
+        batchable && batchers != null && WebhookBatchConfig.isEnabled(taskConfig)
+            ? batchers.get()
+            : null;
+    if (batcher != null) {
+      WebhookBatcher.Destination destination =
+          new WebhookBatcher.Destination(
+              webhookId,
+              customEvent.getRealmId(),
+              url,
+              secret,
+              algorithm,
+              authType,
+              audience,
+              payloadFormat,
+              taskConfig);
+      if (enqueue(batcher, destination, customEvent, formatter)) return;
+    }
+    SenderTask task = new SenderTask(customEvent, getBackOff());
     try {
       task.setFormatter(formatter);
       task.setConfig(taskConfig);
@@ -372,16 +488,89 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
           webhookId);
       return;
     }
+    setProperties(
+        task, webhookId, url, secret, algorithm, authType, audience, customEvent.getRealmId());
+    schedule(task, 0l, TimeUnit.MILLISECONDS);
+  }
+
+  private static void setProperties(
+      SenderTask task,
+      String webhookId,
+      String url,
+      String secret,
+      String algorithm,
+      String authType,
+      String audience,
+      String realmId) {
     task.getProperties().put("webhookId", webhookId);
     task.getProperties().put("url", url);
     if (secret != null) task.getProperties().put("secret", secret);
     if (algorithm != null) task.getProperties().put("algorithm", algorithm);
     if (authType != null) task.getProperties().put("authType", authType);
     if (audience != null) task.getProperties().put("audience", audience);
-    if (customEvent.getRealmId() != null) {
-      task.getProperties().put("realmId", customEvent.getRealmId());
+    if (realmId != null) task.getProperties().put("realmId", realmId);
+  }
+
+  // invalid batch configs already warned about, so the catch-all doesn't warn on every event
+  private static final Set<String> WARNED_BATCH_CONFIGS = ConcurrentHashMap.newKeySet();
+
+  /**
+   * Queue an event with the batcher.
+   *
+   * @return true if queued or deliberately dropped; false to send it without batching
+   */
+  private boolean enqueue(
+      WebhookBatcher batcher,
+      WebhookBatcher.Destination destination,
+      ExtendedAdminEvent customEvent,
+      WebhookPayloadFormatter formatter) {
+    WebhookBatchConfig.Settings settings;
+    try {
+      settings = WebhookBatchConfig.settings(destination.config(), formatter, batcher.limits());
+    } catch (IllegalArgumentException e) {
+      String webhook = destination.webhookId() != null ? destination.webhookId() : "catch-all";
+      if (WARNED_BATCH_CONFIGS.add(webhook + ":" + e.getMessage())) {
+        log.warnf("Webhook %s: %s. Sending without batching.", webhook, e.getMessage());
+      }
+      return false;
     }
-    schedule(task, 0l, TimeUnit.MILLISECONDS);
+    try {
+      batcher.enqueue(destination, customEvent, formatter, settings, contextBaseUri);
+    } catch (Exception e) {
+      log.warnf(
+          e,
+          "Unable to format event %s with payload format %s for webhook %s. Event not sent.",
+          customEvent.getId(),
+          destination.payloadFormat(),
+          destination.webhookId());
+    }
+    return true;
+  }
+
+  /** A send task for a batch, used by {@link WebhookBatcher}. */
+  SenderTask batchTask(
+      WebhookBatcher.Destination destination,
+      WebhookPayloadFormatter formatter,
+      List<ExtendedAdminEvent> events,
+      FormattedPayload payload,
+      String batchId,
+      String baseUri) {
+    SenderTask task = new SenderTask(events, getBackOff());
+    task.setFormatter(formatter);
+    task.setConfig(destination.config());
+    task.setPayload(payload);
+    task.setBatch(batchId, events);
+    setProperties(
+        task,
+        destination.webhookId(),
+        destination.url(),
+        destination.secret(),
+        destination.algorithm(),
+        destination.authType(),
+        destination.audience(),
+        destination.realmId());
+    if (baseUri != null) task.getProperties().put("baseUri", baseUri);
+    return task;
   }
 
   /** Check if the event type is enabled for this webhook */
@@ -460,6 +649,7 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
     }
     String algorithm = task.getProperties().get("algorithm");
     String audience = task.getProperties().get("audience");
+    String baseUri = task.getProperties().getOrDefault("baseUri", contextBaseUri);
     final AtomicReference<String> token = new AtomicReference<>();
     try {
       final String body = payloadFor(task).bodyAsString();
@@ -471,8 +661,7 @@ public class WebhookSenderEventListenerProvider extends HttpSenderEventListenerP
               log.warnf("Cannot generate webhook bearer token: realm %s not found", realmId);
               return;
             }
-            token.set(
-                WebhookJwtSigner.sign(session, realm, algorithm, audience, body, contextBaseUri));
+            token.set(WebhookJwtSigner.sign(session, realm, algorithm, audience, body, baseUri));
           });
     } catch (Exception e) {
       log.warn("Error generating webhook bearer token", e);
