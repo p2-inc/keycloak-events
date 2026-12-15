@@ -126,6 +126,7 @@ public class HttpSenderDeliveryTest {
       HttpSenderEventListenerProvider p = provider("http://127.0.0.1:" + port + path, LOOPBACK);
       SenderEventListenerProvider.SenderException e = send(p);
       assertThat(path, e.getCause() == null, is(true)); // failed on the 3xx status itself
+      assertThat(path, e.isRetryable(), is(false)); // same 3xx every time, so no retry
     }
     assertThat(redirectTargetHits.get(), is(0));
   }

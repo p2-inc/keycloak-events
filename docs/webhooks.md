@@ -170,7 +170,7 @@ A receiver should answer `2xx` straight away and do its work afterwards. Any oth
 
 Payload formats can mark some responses as not worth retrying, such as a rejected API key. The page for each format lists them.
 
-Redirects are not followed: a `3xx` response is a failure. Sends have a connect timeout and a response timeout, and are made only to allowed destination addresses. See [Outbound HTTP settings](../README.md#outbound-http-settings) for the defaults and how to change them.
+Redirects are not followed: a `3xx` response is a failure and is not retried. Sends have a connect timeout and a response timeout, and are made only to allowed destination addresses. See [Outbound HTTP settings](../README.md#outbound-http-settings) for the defaults and how to change them.
 
 ## Recording what was sent
 

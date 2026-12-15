@@ -73,7 +73,7 @@ Each listener must then be enabled in the realms that use it. See the guide for 
 [Webhooks](docs/webhooks.md) (`ext-event-webhook`) and the [HTTP sender](docs/http-sender.md) (`ext-event-http`) send events over HTTP with these rules:
 
 - **Timeouts.** A send fails if the connection takes longer than the connect timeout, or if the receiver stops sending data for longer than the response timeout.
-- **No redirects.** A `3xx` response is a failed send, and the redirect is not followed. OAuth2 token requests don't follow redirects either.
+- **No redirects.** A `3xx` response is a failed send that is not retried, and the redirect is not followed. OAuth2 token requests don't follow redirects either.
 - **Destination addresses are checked.** The host is resolved, every address it resolves to is checked, and the connection is made only to a checked address. Loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast, broadcast and reserved (`240.0.0.0/4`) addresses are always refused, including their IPv4-mapped IPv6 forms. Private-network addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) are allowed unless `allow-private-networks` is `false`.
 - **Webhook URLs are checked when saved.** Creating or updating a webhook returns `400` if its URL (or its OAuth2 token URL) doesn't use `http` or `https`, doesn't use `https` when `https-only` is on, or has a literal IP address that isn't allowed. Host names are not resolved when a webhook is saved; their addresses are checked when an event is sent.
 

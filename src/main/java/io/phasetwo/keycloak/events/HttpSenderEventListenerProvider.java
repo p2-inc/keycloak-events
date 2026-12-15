@@ -1,5 +1,6 @@
 package io.phasetwo.keycloak.events;
 
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
 import static java.net.HttpURLConnection.HTTP_MULT_CHOICE;
 import static java.net.HttpURLConnection.HTTP_OK;
 
@@ -244,6 +245,10 @@ public class HttpSenderEventListenerProvider extends SenderEventListenerProvider
       if (status < HTTP_OK || status >= HTTP_MULT_CHOICE) { // any 2xx is acceptable
         log.warnf("Sending failure for %s (Server response:%d) - %s", targetUri, status, task);
         onFailureStatus(task, status);
+        if (status >= HTTP_MULT_CHOICE && status < HTTP_BAD_REQUEST) {
+          // redirects are not followed, so retrying would get the same 3xx
+          throw new SenderException(false);
+        }
         WebhookPayloadFormatter formatter = task.getFormatter();
         throw new SenderException(formatter == null || formatter.isRetryable(status));
       }
