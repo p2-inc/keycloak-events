@@ -2,8 +2,11 @@ package io.phasetwo.keycloak.resources;
 
 import io.phasetwo.keycloak.events.WebhookConfig;
 import io.phasetwo.keycloak.events.WebhookSenderEventListenerProvider;
+import io.phasetwo.keycloak.events.WebhookSenderEventListenerProviderFactory;
 import io.phasetwo.keycloak.events.format.PayloadFormats;
 import io.phasetwo.keycloak.events.format.WebhookPayloadFormatterFactory;
+import io.phasetwo.keycloak.events.http.DisallowedDestinationException;
+import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import io.phasetwo.keycloak.model.KeycloakEventType;
 import io.phasetwo.keycloak.model.WebhookEventModel;
 import io.phasetwo.keycloak.model.WebhookModel;
@@ -36,6 +39,7 @@ import org.keycloak.events.EventListenerProvider;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.utils.ModelToRepresentation;
+import org.keycloak.provider.ProviderFactory;
 import org.keycloak.services.resources.admin.AdminRoot;
 
 @JBossLog
@@ -327,6 +331,32 @@ public class WebhooksResource extends AbstractAdminResource {
     } catch (URISyntaxException e) {
       throw new BadRequestException(rep.getUrl() + " not a URL");
     }
+    checkDestination(rep.getUrl());
+  }
+
+  /**
+   * Check a URL's scheme and, if its host is an IP literal, its address against the webhook
+   * sender's outbound policy. Host names are not resolved here; their addresses are checked at
+   * delivery time.
+   */
+  private void checkDestination(String url) {
+    try {
+      outboundPolicy().checkUrl(url);
+    } catch (DisallowedDestinationException e) {
+      throw new BadRequestException(e.getMessage());
+    }
+  }
+
+  private OutboundHttpPolicy outboundPolicy() {
+    ProviderFactory<EventListenerProvider> factory =
+        session
+            .getKeycloakSessionFactory()
+            .getProviderFactory(
+                EventListenerProvider.class, WebhookSenderEventListenerProviderFactory.PROVIDER_ID);
+    if (factory instanceof WebhookSenderEventListenerProviderFactory webhookFactory) {
+      return webhookFactory.getOutboundPolicy();
+    }
+    return OutboundHttpPolicy.defaults();
   }
 
   private void mergeWebhook(WebhookRepresentation rep, WebhookModel w) {
@@ -343,6 +373,10 @@ public class WebhooksResource extends AbstractAdminResource {
       config.validateFor(authType);
     } catch (IllegalArgumentException e) {
       throw new BadRequestException(e.getMessage());
+    }
+    if (WebhookModel.AUTH_TYPE_OAUTH2.equals(authType)) {
+      String tokenUrl = config.asMap().get(WebhookConfig.OAUTH2_TOKEN_URL);
+      if (tokenUrl != null) checkDestination(tokenUrl);
     }
 
     w.setUrl(rep.getUrl());

@@ -10,6 +10,9 @@ import io.phasetwo.keycloak.events.format.DefaultPayloadFormatter;
 import io.phasetwo.keycloak.events.format.FormattedPayload;
 import io.phasetwo.keycloak.events.format.PayloadFormats;
 import io.phasetwo.keycloak.events.format.WebhookPayloadFormatter;
+import io.phasetwo.keycloak.events.http.DisallowedDestinationException;
+import io.phasetwo.keycloak.events.http.OutboundHttpClients;
+import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -26,7 +29,6 @@ import lombok.extern.jbosslog.JBossLog;
 import org.apache.http.HttpHeaders;
 import org.apache.http.entity.ByteArrayEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
-import org.apache.http.impl.client.HttpClients;
 import org.keycloak.broker.provider.util.LegacySimpleHttp;
 import org.keycloak.events.Event;
 import org.keycloak.events.admin.AdminEvent;
@@ -50,8 +52,19 @@ public class HttpSenderEventListenerProvider extends SenderEventListenerProvider
   /** Serializes events for tasks scheduled without a formatter. */
   private final DefaultPayloadFormatter defaultFormatter = new DefaultPayloadFormatter();
 
+  /** Timeouts and allowed destinations for outbound requests. Set by the factory. */
+  private OutboundHttpPolicy outboundPolicy = OutboundHttpPolicy.defaults();
+
   public HttpSenderEventListenerProvider(KeycloakSession session, ScheduledExecutorService exec) {
     super(session, exec);
+  }
+
+  public OutboundHttpPolicy getOutboundPolicy() {
+    return outboundPolicy;
+  }
+
+  public void setOutboundPolicy(OutboundHttpPolicy outboundPolicy) {
+    this.outboundPolicy = outboundPolicy == null ? OutboundHttpPolicy.defaults() : outboundPolicy;
   }
 
   @Override
@@ -213,7 +226,9 @@ public class HttpSenderEventListenerProvider extends SenderEventListenerProvider
       throws SenderException, IOException {
     task.incrementAndGetAttempt();
     log.debugf("attempting send to %s", targetUri);
-    try (CloseableHttpClient http = HttpClients.createDefault()) {
+    try (CloseableHttpClient http = OutboundHttpClients.create(outboundPolicy)) {
+      // the resolver checks the address actually connected to; this gives a clear error early
+      outboundPolicy.checkUrl(targetUri);
       FormattedPayload payload = payloadFor(task);
       LegacySimpleHttp request =
           LegacySimpleHttp.doPost(targetUri, http).entity(new ByteArrayEntity(payload.body()));
@@ -235,6 +250,9 @@ public class HttpSenderEventListenerProvider extends SenderEventListenerProvider
     } catch (SenderException se) {
       // rethrow existing SenderException
       throw se;
+    } catch (DisallowedDestinationException e) {
+      log.warnf("Not sending to %s: %s", targetUri, e.getMessage());
+      throw new SenderException(false, e);
     } catch (Exception e) {
       log.warnf(e, "Sending exception to %s", targetUri);
       throw new SenderException(false, e);
