@@ -156,6 +156,7 @@ A payload format changes what a webhook posts, so that events can go straight to
 - [Microsoft Sentinel](payload-formats/azure-sentinel.md) (`azure-sentinel`)
 - [Datadog](payload-formats/datadog.md) (`datadog`)
 - [Google SecOps](payload-formats/google-secops.md) (`google-secops`)
+- [Splunk HEC](payload-formats/splunk-hec.md) (`splunk-hec`)
 
 ## Delivery and retries
 
@@ -168,6 +169,8 @@ A receiver should answer `2xx` straight away and do its work afterwards. Any oth
 | Gives up | 15 minutes after the first attempt |
 
 Payload formats can mark some responses as not worth retrying, such as a rejected API key. The page for each format lists them.
+
+Redirects are not followed: a `3xx` response is a failure and is not retried. Sends have a connect timeout and a response timeout, and are made only to allowed destination addresses. See [Outbound HTTP settings](../README.md#outbound-http-settings) for the defaults and how to change them.
 
 ## Batching
 
@@ -208,6 +211,7 @@ The [payload format](webhook-payload-formats.md) decides what a batch looks like
 | `default` | A JSON array of events. With batching on, the body is an array even when it holds one event. | 1,000 | No limit of its own |
 | `datadog` | The usual JSON array, with more entries | 1,000 | 5 MB |
 | `azure-sentinel` | The usual JSON array, with more rows | 1,000 | 1 MB |
+| `splunk-hec` | Event envelopes one after the other, or a JSON array with `bodyFormat` `array` | 100 | No limit of its own |
 | `google-secops` | Can't batch | | |
 
 Creating or updating a webhook returns `400` if a `batch.*` entry is unknown or invalid, if a value is over the format's limit, or if batching is turned on for a format that can't batch.
@@ -215,7 +219,7 @@ Creating or updating a webhook returns `400` if a `batch.*` entry is unknown or 
 ### How batches are delivered
 
 - **One request at a time per webhook.** A webhook's next batch waits until the current one is delivered or given up, so a webhook's events arrive in order. Unbatched webhooks are not held up: batches are sent on their own threads.
-- **A failed batch is retried as a whole,** with the same backoff as other sends, and the events queued behind it wait. A batch is also retried when the receiver doesn't respond at all, such as on a timeout.
+- **A failed batch is retried as a whole,** with the same backoff as other sends, and the events queued behind it wait. A batch is also retried when the receiver doesn't respond at all, such as on a timeout. A `3xx` response or a destination the [outbound HTTP settings](../README.md#outbound-http-settings) don't allow is not retried, and the batch is dropped.
 - **A batch is all or nothing.** If the receiver rejects it with a status the format doesn't retry, every event in it is dropped. If the receiver accepts it but the response is lost, the retry sends every event again.
 - **A batch that is too large is split.** A body over `batch.maxBytes` is split before it is sent. If the receiver answers `413`, the batch is sent again as two halves, and the webhook's batches stay smaller until its queue empties.
 - **The queue is bounded.** While a receiver is down, events queue in memory up to `batch.maxQueued`. After that, new events are dropped and a warning is logged at most once a minute.
@@ -243,7 +247,7 @@ These options apply to every webhook with batching on. The per-webhook values ar
 | `batchMaxBytes` | `--spi-events-listener-ext-event-webhook-batch-max-bytes` | `5242880` | The highest `batch.maxBytes` |
 | `batchMaxQueued` | `--spi-events-listener-ext-event-webhook-batch-max-queued` | `100000` | The highest `batch.maxQueued` |
 | `batchThreads` | `--spi-events-listener-ext-event-webhook-batch-threads` | Number of CPUs | How many batches can be sent at once, across all webhooks |
-| `batchHttpTimeout` | `--spi-events-listener-ext-event-webhook-batch-http-timeout` | `30000` | Connect and read timeout of each batch request, in milliseconds |
+| `batchHttpTimeout` | `--spi-events-listener-ext-event-webhook-batch-http-timeout` | `30000` | Connect and read timeout of each batch request, in milliseconds. Batch requests use this instead of the outbound HTTP timeouts. |
 | `shutdownDrainTimeout` | `--spi-events-listener-ext-event-webhook-shutdown-drain-timeout` | `10000` | How long shutdown waits for queued events to be sent, in milliseconds |
 
 As environment variables, they are `KC_SPI_EVENTS_LISTENER_EXT_EVENT_WEBHOOK_BATCH_MAX_EVENTS` and so on.

@@ -18,6 +18,7 @@ import io.phasetwo.keycloak.events.WebhookBatchConfig.Settings;
 import io.phasetwo.keycloak.events.auth.OAuth2TokenCache;
 import io.phasetwo.keycloak.events.format.DefaultPayloadFormatter;
 import io.phasetwo.keycloak.events.format.WebhookPayloadFormatter;
+import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -39,6 +40,10 @@ public class WebhookBatcherTest {
   static final Duration WAIT = Duration.ofSeconds(5);
   static final Map<String, String> BATCH_CONFIG = Map.of(WebhookBatchConfig.ENABLED, "true");
 
+  /** The receiver is on this host. */
+  static final OutboundHttpPolicy LOOPBACK =
+      OutboundHttpPolicy.builder().allowLoopback(true).build();
+
   RecordingServer server;
   int port;
   WebhookBatcher batcher;
@@ -58,6 +63,10 @@ public class WebhookBatcherTest {
   }
 
   WebhookBatcher batcher() {
+    return batcher(LOOPBACK);
+  }
+
+  WebhookBatcher batcher(OutboundHttpPolicy policy) {
     WebhookSenderEventListenerProvider sender =
         new WebhookSenderEventListenerProvider(
             null, new WebhookSenderConfig(false, false), new OAuth2TokenCache(WAIT));
@@ -68,6 +77,7 @@ public class WebhookBatcherTest {
     retry.put("backoffRandomizationFactor", 0.0);
     retry.put("backoffMaxElapsedTime", 1000);
     sender.setConfig(retry);
+    sender.setOutboundPolicy(policy);
     batcher = new WebhookBatcher(sender, Limits.DEFAULT, 2, 2000);
     return batcher;
   }
@@ -199,6 +209,31 @@ public class WebhookBatcherTest {
   }
 
   @Test
+  public void testRedirectIsDroppedAndNotRetried() throws Exception {
+    batcher();
+    AtomicInteger calls = new AtomicInteger();
+    responder = c -> Reply.status(calls.incrementAndGet() == 1 ? 302 : 202);
+    Settings s = settings(2, 1_000_000, 50, 100);
+    enqueue(destination(Map.of()), s, 0, 4);
+    assertThat(ids(server.await(WAIT, r -> true)), contains("e0", "e1"));
+    assertThat(ids(server.await(WAIT, r -> true)), contains("e2", "e3"));
+    Thread.sleep(200);
+    assertThat(server.drain(), empty());
+  }
+
+  @Test
+  public void testRefusedDestinationIsDroppedAndNotRetried() throws Exception {
+    // the default policy refuses loopback, so nothing reaches the receiver
+    batcher(OutboundHttpPolicy.defaults());
+    enqueue(destination(Map.of()), settings(2, 1_000_000, 50, 100), 0, 4);
+    // retries would keep a batch outstanding for backoffMaxElapsedTime (1s)
+    long start = System.nanoTime();
+    awaitOutstanding(0);
+    assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), lessThan(1000L));
+    assertThat(server.drain(), empty());
+  }
+
+  @Test
   public void testPayloadTooLargeIsSplit() throws Exception {
     batcher();
     responder =
@@ -284,6 +319,7 @@ public class WebhookBatcherTest {
             null, new WebhookSenderConfig(false, false), new OAuth2TokenCache(WAIT));
     // a retry far in the future
     slow.setConfig(Map.of("backoffInitialInterval", 60_000, "backoffRandomizationFactor", 0.0));
+    slow.setOutboundPolicy(LOOPBACK);
     b.shutdown(Duration.ZERO);
     batcher = new WebhookBatcher(slow, Limits.DEFAULT, 2, 2000);
     AtomicInteger calls = new AtomicInteger();

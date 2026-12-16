@@ -56,6 +56,8 @@ To send events in a payload format with an API key header:
 
 Header values are stored as plain text in the realm attribute, and anyone who can view the realm can read them. A [webhook](webhooks.md) masks its secrets instead.
 
+Sends have a connect timeout and a response timeout, don't follow redirects, and are made only to allowed destination addresses. See [Outbound HTTP settings](../README.md#outbound-http-settings).
+
 ## What it doesn't do
 
 - **It doesn't filter events.** Every user and admin event in the realm is sent.

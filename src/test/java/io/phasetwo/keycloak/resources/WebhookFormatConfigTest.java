@@ -116,6 +116,60 @@ public class WebhookFormatConfigTest extends AbstractResourceTest {
   }
 
   @Test
+  public void testDisallowedDestinationsAreRejected() throws Exception {
+    for (String url :
+        List.of(
+            "http://127.0.0.1:8080/hook",
+            "http://[::1]/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://169.254.1.1/hook",
+            "http://0.0.0.0/hook",
+            "http://224.0.0.1/hook",
+            "ftp://example.com/hook")) {
+      LegacySimpleHttp.Response response = post(webhook(url));
+      assertThat(url, response.getStatus(), is(400));
+      assertThat(url, response.asString(), containsString("not allowed"));
+    }
+  }
+
+  @Test
+  public void testDisallowedTokenUrlIsRejected() throws Exception {
+    WebhookRepresentation rep = webhook("https://example.com/oauth2");
+    rep.setAuthType("oauth2-client-credentials");
+    rep.setConfig(
+        Map.of(
+            "oauth2.tokenUrl", "http://127.0.0.1/token",
+            "oauth2.clientId", "client",
+            "oauth2.clientSecret", "secret"));
+    LegacySimpleHttp.Response response = post(rep);
+    assertThat(response.getStatus(), is(400));
+    assertThat(response.asString(), containsString("not allowed"));
+  }
+
+  @Test
+  public void testUpdateToDisallowedDestinationIsRejected() throws Exception {
+    String id = create(webhook("https://example.com/update-destination"));
+    try {
+      WebhookRepresentation rep = webhook("http://127.0.0.1/hook");
+      LegacySimpleHttp.Response response =
+          LegacySimpleHttp.doPut(baseUrl() + "/" + urlencode(id), httpClient)
+              .auth(token())
+              .json(rep)
+              .asResponse();
+      assertThat(response.getStatus(), is(400));
+      assertThat(get(id).getUrl(), is("https://example.com/update-destination"));
+    } finally {
+      delete(id);
+    }
+  }
+
+  @Test
+  public void testPrivateNetworkDestinationIsAllowedByDefault() throws Exception {
+    String id = create(webhook("http://10.1.2.3:8080/hook"));
+    delete(id);
+  }
+
+  @Test
   public void testOAuth2RequiresClientCredentials() throws Exception {
     WebhookRepresentation rep = webhook("https://example.com/oauth2");
     rep.setAuthType("oauth2-client-credentials");

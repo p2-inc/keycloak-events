@@ -7,6 +7,7 @@ import io.phasetwo.keycloak.events.WebhookBatchConfig.Limits;
 import io.phasetwo.keycloak.events.WebhookBatchConfig.Settings;
 import io.phasetwo.keycloak.events.format.FormattedPayload;
 import io.phasetwo.keycloak.events.format.WebhookPayloadFormatter;
+import io.phasetwo.keycloak.events.http.DisallowedDestinationException;
 import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
 import java.io.IOException;
 import java.time.Duration;
@@ -363,10 +364,12 @@ public class WebhookBatcher {
       }
       return;
     }
-    // unlike single-event sends, a batch is retried when the receiver gave no response at all
-    boolean retryable = e.isRetryable() || status == SenderException.NO_STATUS;
+    // unlike single-event sends, a batch is retried when the receiver gave no response at all,
+    // but not when the outbound policy refused the destination: retrying would be refused again
+    boolean refused = e.getCause() instanceof DisallowedDestinationException;
+    boolean retryable = !refused && (e.isRetryable() || status == SenderException.NO_STATUS);
     if (!retryable) {
-      dropped(q, sending, DropReason.REJECTED, status);
+      dropped(q, sending, DropReason.REJECTED, statusOrNull(e));
       complete(q);
       return;
     }

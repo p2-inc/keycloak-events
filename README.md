@@ -26,7 +26,7 @@ Event listeners and utilities for Keycloak: send events to webhooks and SIEM pla
 | Feature | What it does | Guide |
 | --- | --- | --- |
 | Webhooks | Sends user and admin events to HTTP endpoints you subscribe through a REST API, filtered by event type, with signing, retries and optional delivery history | [Webhooks](docs/webhooks.md) |
-| Payload formats | Sends webhook events to Microsoft Sentinel, Datadog and Google SecOps in the shape each platform's ingestion API expects. You can add your own formats. | [Payload formats](docs/webhook-payload-formats.md) |
+| Payload formats | Sends webhook events to Microsoft Sentinel, Datadog, Google SecOps and Splunk (or any HEC-compatible receiver) in the shape each platform's ingestion API expects. You can add your own formats. | [Payload formats](docs/webhook-payload-formats.md) |
 | Publishing events | A REST endpoint for your application's own events, which are delivered to the same webhooks | [Publishing your own events](docs/publishing-events.md) |
 | HTTP sender | Posts every event in a realm to one URL, with optional HMAC signing and retries | [HTTP sender](docs/http-sender.md) |
 | Script listener | Runs JavaScript you provide for each event | [Script event listener](docs/script-listener.md) |
@@ -34,7 +34,7 @@ Event listeners and utilities for Keycloak: send events to webhooks and SIEM pla
 | User change listener | A base class for running code when a user is added or removed | [User change listener](docs/user-change-listener.md) |
 | Listener configuration | Per-realm configuration from realm attributes, and several instances of one listener, for these listeners and your own | [Configuring event listeners](docs/configuration.md) |
 
-SIEM guides: [Microsoft Sentinel](docs/payload-formats/azure-sentinel.md), [Datadog](docs/payload-formats/datadog.md), [Google SecOps](docs/payload-formats/google-secops.md).
+SIEM guides: [Microsoft Sentinel](docs/payload-formats/azure-sentinel.md), [Datadog](docs/payload-formats/datadog.md), [Google SecOps](docs/payload-formats/google-secops.md), [Splunk HEC](docs/payload-formats/splunk-hec.md).
 
 ## Quick start
 
@@ -67,6 +67,43 @@ To add the extension to your own Keycloak:
 3. Run `kc.sh build` and restart Keycloak.
 
 Each listener must then be enabled in the realms that use it. See the guide for each feature.
+
+## Outbound HTTP settings
+
+[Webhooks](docs/webhooks.md) (`ext-event-webhook`) and the [HTTP sender](docs/http-sender.md) (`ext-event-http`) send events over HTTP with these rules:
+
+- **Timeouts.** A send fails if the connection takes longer than the connect timeout, or if the receiver stops sending data for longer than the response timeout. [Batched](docs/webhooks.md#batching) webhook requests use `batchHttpTimeout` for both instead.
+- **No redirects.** A `3xx` response is a failed send that is not retried, and the redirect is not followed. OAuth2 token requests don't follow redirects either.
+- **Destination addresses are checked.** The host is resolved, every address it resolves to is checked, and the connection is made only to a checked address. Loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast, broadcast and reserved (`240.0.0.0/4`) addresses are always refused, including their IPv4-mapped IPv6 forms. Private-network addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) are allowed unless `allow-private-networks` is `false`.
+- **Webhook URLs are checked when saved.** Creating or updating a webhook returns `400` if its URL (or its OAuth2 token URL) doesn't use `http` or `https`, doesn't use `https` when `https-only` is on, or has a literal IP address that isn't allowed. Host names are not resolved when a webhook is saved; their addresses are checked when an event is sent.
+
+Each listener reads its own settings, so set them for both if you use both:
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `allow-private-networks` | `true` | Allow sending to private-network addresses. Set it to `false` if receivers are always on the public internet. |
+| `https-only` | `false` | Refuse `http` URLs |
+| `denied-cidrs` | (none) | A comma-separated list of additional IPv4 or IPv6 ranges to refuse, such as `203.0.113.0/24,2001:db8::/32` |
+| `connect-timeout-ms` | `5000` | The connect timeout, in milliseconds |
+| `response-timeout-ms` | `10000` | The response timeout, in milliseconds: the longest wait for data from the receiver |
+| `allow-loopback` | `false` | Allow sending to loopback addresses. For tests and local development only, when the receiver runs on the same host as Keycloak. |
+
+Set them as server options. For webhooks:
+
+```
+--spi-events-listener-ext-event-webhook-allow-private-networks=false
+--spi-events-listener-ext-event-webhook-https-only=true
+--spi-events-listener-ext-event-webhook-denied-cidrs=203.0.113.0/24,2001:db8::/32
+```
+
+or as environment variables:
+
+```
+KC_SPI_EVENTS_LISTENER_EXT_EVENT_WEBHOOK_ALLOW_PRIVATE_NETWORKS=false
+KC_SPI_EVENTS_LISTENER_EXT_EVENT_WEBHOOK_HTTPS_ONLY=true
+```
+
+For the HTTP sender, use `ext-event-http` in place of `ext-event-webhook` (`KC_SPI_EVENTS_LISTENER_EXT_EVENT_HTTP_...`). A send refused by these rules is not retried, and the reason is logged.
 
 ## Compatibility
 
