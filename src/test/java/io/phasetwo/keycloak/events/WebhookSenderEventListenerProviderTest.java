@@ -410,6 +410,8 @@ public class WebhookSenderEventListenerProviderTest extends AbstractResourceTest
     // Adding rights
     String realmManagementId = realm.clients().findByClientId("realm-management").get(0).getId();
     String clientId = realm.clients().findByClientId(realmAdminClientId).get(0).getId();
+    // Since Keycloak 26.8.2 the Admin REST API requires the kc-admin-api client scope
+    addAdminApiClientScope(realm, clientId);
     String serviceUserId = realm.clients().get(clientId).getServiceAccountUser().getId();
     List<RoleRepresentation> availableRoles =
         realm.users().get(serviceUserId).roles().clientLevel(realmManagementId).listAvailable();
@@ -477,6 +479,16 @@ public class WebhookSenderEventListenerProviderTest extends AbstractResourceTest
     }
   }
 
+  private static void addAdminApiClientScope(RealmResource realm, String clientId) {
+    String scopeId =
+        realm.clientScopes().findAll().stream()
+            .filter(s -> "kc-admin-api".equals(s.getName()))
+            .findFirst()
+            .orElseThrow()
+            .getId();
+    realm.clients().get(clientId).addDefaultClientScope(scopeId);
+  }
+
   @Test
   public void testAdminEventContainsCorrectRealmCreatedByMaterRemovedByTest() throws Exception {
     // Create a realm for tests
@@ -508,6 +520,8 @@ public class WebhookSenderEventListenerProviderTest extends AbstractResourceTest
     // Adding rights
     String realmManagementId = realm.clients().findByClientId("realm-management").get(0).getId();
     String clientId = realm.clients().findByClientId(realmAdminClientId).get(0).getId();
+    // Since Keycloak 26.8.2 the Admin REST API requires the kc-admin-api client scope
+    addAdminApiClientScope(realm, clientId);
     String serviceUserId = realm.clients().get(clientId).getServiceAccountUser().getId();
     List<RoleRepresentation> availableRoles =
         realm.users().get(serviceUserId).roles().clientLevel(realmManagementId).listAvailable();
