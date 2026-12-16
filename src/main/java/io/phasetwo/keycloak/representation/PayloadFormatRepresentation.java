@@ -16,4 +16,10 @@ public class PayloadFormatRepresentation {
   private String id;
   private String helpText;
   private List<ConfigPropertyRepresentation> properties;
+
+  /** The most events the format puts in one batched request; null if it can't batch. */
+  private Integer maxBatchSize;
+
+  /** The largest batched request body the format allows, in bytes; null for no limit of its own. */
+  private Integer maxBatchBytes;
 }

@@ -235,6 +235,13 @@ public class HttpSenderEventListenerProvider extends SenderEventListenerProvider
           LegacySimpleHttp.doPost(targetUri, http).entity(new ByteArrayEntity(payload.body()));
       request.header(HttpHeaders.CONTENT_TYPE, payload.contentType());
       payload.headers().forEach(request::header);
+      int timeout = task.getTimeoutMillis();
+      if (timeout > 0) {
+        request
+            .connectTimeoutMillis(timeout)
+            .connectionRequestTimeoutMillis(timeout)
+            .socketTimeOutMillis(timeout);
+      }
       if (authDecorator != null) {
         authDecorator.accept(request);
       }
@@ -247,10 +254,10 @@ public class HttpSenderEventListenerProvider extends SenderEventListenerProvider
         onFailureStatus(task, status);
         if (status >= HTTP_MULT_CHOICE && status < HTTP_BAD_REQUEST) {
           // redirects are not followed, so retrying would get the same 3xx
-          throw new SenderException(false);
+          throw new SenderException(false, status);
         }
         WebhookPayloadFormatter formatter = task.getFormatter();
-        throw new SenderException(formatter == null || formatter.isRetryable(status));
+        throw new SenderException(formatter == null || formatter.isRetryable(status), status);
       }
     } catch (SenderException se) {
       // rethrow existing SenderException

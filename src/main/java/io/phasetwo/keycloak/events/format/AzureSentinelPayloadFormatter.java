@@ -70,6 +70,9 @@ public class AzureSentinelPayloadFormatter implements WebhookPayloadFormatter {
   /** The Logs Ingestion API accepts at most 1 MB per call. */
   static final int MAX_BODY_BYTES = 1024 * 1024;
 
+  /** Rows per call when batching. The API limits calls by size, so this only bounds the work. */
+  static final int MAX_BATCH = 1000;
+
   /**
    * Bad payloads, missing permissions (403), unknown DCR/stream (404) and oversized calls (413)
    * won't succeed on retry. 401 is retried with a freshly fetched token.
@@ -82,12 +85,23 @@ public class AzureSentinelPayloadFormatter implements WebhookPayloadFormatter {
     List<Map<String, Object>> rows = new ArrayList<>(events.size());
     for (ExtendedAdminEvent e : events) rows.add(row(new EventView(e)));
     String body = JsonSerialization.writeValueAsString(rows);
-    if (body.getBytes(StandardCharsets.UTF_8).length > MAX_BODY_BYTES) {
-      // only possible with huge details; drop them rather than have the call rejected
-      for (Map<String, Object> row : rows) row.remove("Details");
+    if (rows.size() == 1 && body.getBytes(StandardCharsets.UTF_8).length > MAX_BODY_BYTES) {
+      // only possible with huge details; drop them rather than have the call rejected. an
+      // oversized batch is left alone: the batcher splits it instead.
+      rows.get(0).remove("Details");
       body = JsonSerialization.writeValueAsString(rows);
     }
     return FormattedPayload.json(body);
+  }
+
+  @Override
+  public int maxBatchSize() {
+    return MAX_BATCH;
+  }
+
+  @Override
+  public int maxBatchBytes() {
+    return MAX_BODY_BYTES;
   }
 
   @Override

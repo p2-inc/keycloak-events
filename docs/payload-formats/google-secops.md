@@ -166,7 +166,7 @@ If events are ingested but parse poorly, a [parser extension](https://cloud.goog
 
 ## Limits
 
-- Each request carries one event. Webhook feeds accept up to 4 MB per request and 15,000 requests per second per SecOps instance.
+- Each request carries one event. This format can't be used with [batching](../webhooks.md#batching). Webhook feeds accept up to 4 MB per request and 15,000 requests per second per SecOps instance.
 
 ## Troubleshooting
 

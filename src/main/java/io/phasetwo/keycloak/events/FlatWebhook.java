@@ -32,6 +32,14 @@ public class FlatWebhook {
   @JsonProperty("rawPayload")
   private final String rawPayload;
 
+  /** The id of the batch, for a batched send; null otherwise. */
+  @JsonProperty("batchId")
+  private String batchId;
+
+  /** The number of events in the batch, for a batched send; null otherwise. */
+  @JsonProperty("batchSize")
+  private Integer batchSize;
+
   public Map<String, Object> toMap() {
     Map<String, Object> map = new LinkedHashMap<>();
     FlatEvents.putIfNotNull(map, "eventType", eventType);
@@ -42,6 +50,8 @@ public class FlatWebhook {
     map.put("retryNum", retryNum);
     map.put("sentAt", sentAt);
     FlatEvents.putIfNotNull(map, "rawPayload", rawPayload);
+    FlatEvents.putIfNotNull(map, "batchId", batchId);
+    FlatEvents.putIfNotNull(map, "batchSize", batchSize);
     return map;
   }
 }

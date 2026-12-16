@@ -146,7 +146,7 @@ Splunk extracts the JSON fields of `event` at search time.
 
 ## Limits
 
-- Each request carries one event. HEC's default `max_content_length` is 1 MB per request, far more than one event needs.
+- Each request carries one event unless the webhook turns on [batching](../webhooks.md#batching), which sends up to 100 events per request. A batch HEC answers with `413` (over its `max_content_length`) is sent again as two halves. Set `batch.maxBytes` below your `max_content_length` to avoid the extra request.
 - Indexer acknowledgment is not supported: with it on, HEC requires an `X-Splunk-Request-Channel` header and answers `400` without one, and the webhook doesn't poll for acknowledgments. Leave it off for the token.
 - Only the `/services/collector/event` endpoint is supported. The `/services/collector/raw` endpoint indexes the body as raw text, envelope included.
 

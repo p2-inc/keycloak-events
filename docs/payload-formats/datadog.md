@@ -166,7 +166,7 @@ A complete entry for a login:
 
 ## Limits
 
-- Each request carries one event. The intake accepts up to 1,000 entries and 5 MB per request, and each entry is far smaller than that.
+- Each request carries one event, unless [batching](../webhooks.md#batching) is on. The intake accepts up to 1,000 entries and 5 MB per request, and a batch is split to stay under 90% of that unless `batch.maxBytes` says otherwise. Batching is recommended for busy realms.
 - Datadog truncates log entries over 1 MB.
 
 ## Troubleshooting

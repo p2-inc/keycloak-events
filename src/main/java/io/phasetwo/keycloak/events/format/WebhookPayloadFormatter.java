@@ -33,9 +33,20 @@ public interface WebhookPayloadFormatter extends Provider {
   FormattedPayload format(List<ExtendedAdminEvent> events, Map<String, String> config)
       throws IOException;
 
-  /** The maximum number of events this formatter can put in a single request. */
+  /**
+   * The maximum number of events this formatter can put in a single request. Formats that return 1
+   * can't be used with batching.
+   */
   default int maxBatchSize() {
     return 1;
+  }
+
+  /**
+   * The largest request body, in bytes, the receiver accepts. Batches are split to stay under it.
+   * The default is no limit of the format's own.
+   */
+  default int maxBatchBytes() {
+    return Integer.MAX_VALUE;
   }
 
   /**
