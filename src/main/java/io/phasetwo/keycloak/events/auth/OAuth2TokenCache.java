@@ -2,6 +2,8 @@ package io.phasetwo.keycloak.events.auth;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.base.Strings;
+import io.phasetwo.keycloak.events.http.OutboundHttpClients;
+import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Map;
@@ -11,9 +13,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import lombok.extern.jbosslog.JBossLog;
-import org.apache.http.client.config.RequestConfig;
 import org.apache.http.impl.client.CloseableHttpClient;
-import org.apache.http.impl.client.HttpClients;
 import org.keycloak.broker.provider.util.LegacySimpleHttp;
 
 /**
@@ -36,6 +36,7 @@ public class OAuth2TokenCache {
   static final long DEFAULT_EXPIRES_IN_SECONDS = 300;
 
   private final Duration timeout;
+  private final OutboundHttpPolicy policy;
   private final Map<OAuth2ClientCredentials, CachedToken> cache = new ConcurrentHashMap<>();
   private final Map<OAuth2ClientCredentials, CompletableFuture<CachedToken>> inFlight =
       new ConcurrentHashMap<>();
@@ -50,7 +51,16 @@ public class OAuth2TokenCache {
    * @param timeout the connect, connection-pool and read timeout for token requests
    */
   public OAuth2TokenCache(Duration timeout) {
+    this(timeout, OutboundHttpPolicy.defaults());
+  }
+
+  /**
+   * @param timeout the connect, connection-pool and read timeout for token requests
+   * @param policy the allowed token endpoint URLs and addresses; its timeouts are not used
+   */
+  public OAuth2TokenCache(Duration timeout, OutboundHttpPolicy policy) {
     this.timeout = timeout;
+    this.policy = policy == null ? OutboundHttpPolicy.defaults() : policy;
   }
 
   /**
@@ -118,14 +128,9 @@ public class OAuth2TokenCache {
   private CachedToken fetch(OAuth2ClientCredentials credentials) throws IOException {
     String tokenUrl = credentials.tokenUrl();
     int millis = (int) timeout.toMillis();
-    RequestConfig requestConfig =
-        RequestConfig.custom()
-            .setConnectTimeout(millis)
-            .setConnectionRequestTimeout(millis)
-            .setSocketTimeout(millis)
-            .build();
-    try (CloseableHttpClient http =
-        HttpClients.custom().setDefaultRequestConfig(requestConfig).build()) {
+    policy.checkUrl(tokenUrl);
+    // no redirects, and the token endpoint's address is checked against the policy at connect time
+    try (CloseableHttpClient http = OutboundHttpClients.create(policy, millis, millis)) {
       LegacySimpleHttp request =
           LegacySimpleHttp.doPost(tokenUrl, http)
               .param("grant_type", "client_credentials")

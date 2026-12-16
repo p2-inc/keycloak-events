@@ -11,6 +11,8 @@ import io.phasetwo.keycloak.Helpers;
 import io.phasetwo.keycloak.RecordingServer;
 import io.phasetwo.keycloak.RecordingServer.Captured;
 import io.phasetwo.keycloak.RecordingServer.Reply;
+import io.phasetwo.keycloak.events.http.DisallowedDestinationException;
+import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -32,9 +34,13 @@ import org.junit.jupiter.api.Test;
 
 public class OAuth2TokenCacheTest {
 
+  // the test token endpoints run on this host
+  static final OutboundHttpPolicy LOOPBACK =
+      OutboundHttpPolicy.builder().allowLoopback(true).build();
+
   RecordingServer server;
   OAuth2ClientCredentials config;
-  OAuth2TokenCache tokens = new OAuth2TokenCache(Duration.ofSeconds(10));
+  OAuth2TokenCache tokens = new OAuth2TokenCache(Duration.ofSeconds(10), LOOPBACK);
   AtomicInteger issued = new AtomicInteger();
   AtomicInteger status = new AtomicInteger(200);
   AtomicInteger delayMillis = new AtomicInteger();
@@ -149,6 +155,20 @@ public class OAuth2TokenCacheTest {
   }
 
   @Test
+  public void testDisallowedTokenEndpointIsRefused() throws Exception {
+    OAuth2TokenCache defaults = new OAuth2TokenCache(Duration.ofSeconds(5));
+    assertThrows(DisallowedDestinationException.class, () -> defaults.getToken(config));
+    assertThat(server.drain(), hasSize(0));
+  }
+
+  @Test
+  public void testRedirectIsAFailure() throws Exception {
+    status.set(302);
+    IOException e = assertThrows(IOException.class, () -> tokens.getToken(config));
+    assertThat(e.getMessage(), containsString("302"));
+  }
+
+  @Test
   public void testTokenEndpointErrorThrows() throws Exception {
     status.set(401);
     assertThrows(IOException.class, () -> tokens.getToken(config));
@@ -157,7 +177,7 @@ public class OAuth2TokenCacheTest {
 
   @Test
   public void testStalledTokenEndpointTimesOut() throws Exception {
-    tokens = new OAuth2TokenCache(Duration.ofMillis(500));
+    tokens = new OAuth2TokenCache(Duration.ofMillis(500), LOOPBACK);
     stalled = new StalledEndpoint();
     OAuth2ClientCredentials hung = stalled.credentials("hung-client");
     long start = System.nanoTime();
@@ -168,7 +188,7 @@ public class OAuth2TokenCacheTest {
   @Test
   public void testStalledTokenEndpointDoesNotBlockOtherClients() throws Exception {
     // long enough that the hung fetch is certainly still in flight during the other fetch
-    tokens = new OAuth2TokenCache(Duration.ofSeconds(5));
+    tokens = new OAuth2TokenCache(Duration.ofSeconds(5), LOOPBACK);
     stalled = new StalledEndpoint();
     OAuth2ClientCredentials hung = stalled.credentials("hung-client");
     ExecutorService pool = Executors.newFixedThreadPool(2);

@@ -14,6 +14,7 @@ import io.phasetwo.keycloak.RecordingServer.Reply;
 import io.phasetwo.keycloak.events.auth.HmacSigner;
 import io.phasetwo.keycloak.events.format.FormattedPayload;
 import io.phasetwo.keycloak.events.format.WebhookPayloadFormatter;
+import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -57,6 +58,8 @@ public class HttpSenderPayloadTest {
     config.put("targetUri", "http://localhost:" + port + "/hook");
     if (secret != null) config.put("sharedSecret", secret);
     p.setConfig(config);
+    // the test receiver runs on this host
+    p.setOutboundPolicy(OutboundHttpPolicy.builder().allowLoopback(true).build());
     return p;
   }
 

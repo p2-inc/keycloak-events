@@ -3,6 +3,7 @@ package io.phasetwo.keycloak.events;
 import com.google.auto.service.AutoService;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.phasetwo.keycloak.events.auth.OAuth2TokenCache;
+import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import java.time.Duration;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -24,8 +25,11 @@ public class WebhookSenderEventListenerProviderFactory
   /** Timeout for each phase (connect, pool, read) of an OAuth2 token request. */
   static final Duration OAUTH2_TOKEN_TIMEOUT = Duration.ofSeconds(10);
 
+  private OutboundHttpPolicy outboundPolicy = OutboundHttpPolicy.defaults();
+
   // tokens for oauth2-client-credentials webhooks, shared by every session on this node
-  private final OAuth2TokenCache oauth2Tokens = new OAuth2TokenCache(OAUTH2_TOKEN_TIMEOUT);
+  private OAuth2TokenCache oauth2Tokens =
+      new OAuth2TokenCache(OAUTH2_TOKEN_TIMEOUT, OutboundHttpPolicy.defaults());
 
   @Override
   public String getId() {
@@ -34,7 +38,18 @@ public class WebhookSenderEventListenerProviderFactory
 
   @Override
   public WebhookSenderEventListenerProvider create(KeycloakSession session) {
-    return new WebhookSenderEventListenerProvider(session, exec, config, oauth2Tokens);
+    WebhookSenderEventListenerProvider provider =
+        new WebhookSenderEventListenerProvider(session, exec, config, oauth2Tokens);
+    provider.setOutboundPolicy(outboundPolicy);
+    return provider;
+  }
+
+  /**
+   * @return the timeouts and allowed destinations for webhook delivery, also used to validate
+   *     webhook URLs when they are saved
+   */
+  public OutboundHttpPolicy getOutboundPolicy() {
+    return outboundPolicy;
   }
 
   @Override
@@ -43,6 +58,9 @@ public class WebhookSenderEventListenerProviderFactory
     boolean logWebhookEvents = scope.getBoolean("logWebhookEvents", false);
     config = new WebhookSenderConfig(storeWebhookEvents, logWebhookEvents);
     log.infof("storeWebhookEvents %b, logWebhookEvents %b", storeWebhookEvents, logWebhookEvents);
+    outboundPolicy = OutboundHttpPolicy.fromScope(scope);
+    oauth2Tokens = new OAuth2TokenCache(OAUTH2_TOKEN_TIMEOUT, outboundPolicy);
+    log.infof("%s outbound HTTP: %s", PROVIDER_ID, outboundPolicy);
 
     exec =
         MoreExecutors.getExitingScheduledExecutorService(
