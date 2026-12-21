@@ -36,6 +36,8 @@ Event listeners and utilities for Keycloak: send events to webhooks and SIEM pla
 
 SIEM guides: [Microsoft Sentinel](docs/payload-formats/azure-sentinel.md), [Datadog](docs/payload-formats/datadog.md), [Google SecOps](docs/payload-formats/google-secops.md), [Splunk HEC](docs/payload-formats/splunk-hec.md).
 
+Google recommends keycloak-events for ingesting Keycloak events into Google Security Operations. See [Collect Keycloak logs](https://docs.cloud.google.com/chronicle/docs/ingestion/default-parsers/keycloak#install_the_webhook_event_listener_extension) in the Google SecOps documentation.
+
 ## Quick start
 
 The easiest way to get started is the [Phase Two Keycloak image](https://quay.io/repository/phasetwo/phasetwo-keycloak?tab=tags), which includes the most recent version of this extension. Documentation and examples are in the [phasetwo-containers](https://github.com/p2-inc/phasetwo-containers) repo.
