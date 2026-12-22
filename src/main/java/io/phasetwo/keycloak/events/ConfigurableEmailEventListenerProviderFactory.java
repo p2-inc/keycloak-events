@@ -24,7 +24,8 @@ import org.keycloak.models.RealmModel;
  * notification for each use of a recovery code: a successful sign-in with one, or a completed
  * account recovery (the summary {@code UPDATE_CREDENTIAL} event of the
  * p2-inc/keycloak-account-recovery extension). Other sign-ins do not send email. For the account
- * recovery summary, this notification replaces the generic {@code UPDATE_CREDENTIAL} email.
+ * recovery summary, this notification replaces the generic {@code UPDATE_CREDENTIAL} email, and the
+ * generic {@code REMOVE_CREDENTIAL} emails for the credentials the recovery removed are not sent.
  */
 @JBossLog
 @AutoService(EventListenerProviderFactory.class)

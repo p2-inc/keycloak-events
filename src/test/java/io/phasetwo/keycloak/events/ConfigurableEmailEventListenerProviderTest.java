@@ -148,10 +148,92 @@ public class ConfigurableEmailEventListenerProviderTest {
     stock.forEach(provider::onEvent);
 
     assertThat(queued, equalTo(List.of(summary)));
-    // Everything except the summary still reaches the generic email listener.
-    List<Event> forwarded = new ArrayList<>(others);
+    // Everything except the summary and the recovery's credential removals still reaches the
+    // generic email listener.
+    List<Event> forwarded = new ArrayList<>();
+    for (Event e : others) {
+      if (e.getType() != EventType.REMOVE_CREDENTIAL) forwarded.add(e);
+    }
     forwarded.addAll(stock);
     assertThat(delegate.events, equalTo(forwarded));
+  }
+
+  private static Event recoveryRemoval() {
+    Map<String, String> details = recoveryDetails("account_recovery");
+    details.put(Details.CREDENTIAL_TYPE, "webauthn-passwordless");
+    details.put("credential_id", "cred-uuid");
+    return event(EventType.REMOVE_CREDENTIAL, details);
+  }
+
+  @Test
+  public void detectsOnlyAccountRecoveryRemoval() {
+    assertThat(
+        ConfigurableEmailEventListenerProvider.isAccountRecoveryRemoval(recoveryRemoval()),
+        is(true));
+    assertThat(
+        ConfigurableEmailEventListenerProvider.isAccountRecoveryRemoval(
+            event(
+                EventType.REMOVE_CREDENTIAL,
+                ImmutableMap.of(Details.CREDENTIAL_TYPE, "webauthn-passwordless"))),
+        is(false));
+    assertThat(
+        ConfigurableEmailEventListenerProvider.isAccountRecoveryRemoval(
+            event(EventType.REMOVE_CREDENTIAL, null)),
+        is(false));
+    Map<String, String> noReason = recoveryDetails(null);
+    assertThat(
+        ConfigurableEmailEventListenerProvider.isAccountRecoveryRemoval(
+            event(EventType.REMOVE_CREDENTIAL, noReason)),
+        is(false));
+    assertThat(
+        ConfigurableEmailEventListenerProvider.isAccountRecoveryRemoval(accountRecoverySummary()),
+        is(false));
+    assertThat(ConfigurableEmailEventListenerProvider.isAccountRecoveryRemoval(null), is(false));
+  }
+
+  @Test
+  public void accountRecoveryRemovalSuppressesGenericEmailWhenEnabled() {
+    RecordingDelegate delegate = new RecordingDelegate();
+    List<Event> queued = new ArrayList<>();
+    ConfigurableEmailEventListenerProvider provider =
+        new ConfigurableEmailEventListenerProvider(delegate, true, queued::add);
+
+    provider.onEvent(recoveryRemoval());
+    provider.onEvent(recoveryRemoval());
+
+    assertThat(delegate.events.isEmpty(), is(true));
+    assertThat(queued.isEmpty(), is(true));
+  }
+
+  @Test
+  public void accountRecoveryRemovalGoesToGenericEmailWhenDisabled() {
+    RecordingDelegate delegate = new RecordingDelegate();
+    List<Event> queued = new ArrayList<>();
+    ConfigurableEmailEventListenerProvider provider =
+        new ConfigurableEmailEventListenerProvider(delegate, false, queued::add);
+
+    Event removal = recoveryRemoval();
+    provider.onEvent(removal);
+
+    assertThat(delegate.events, equalTo(List.of(removal)));
+    assertThat(queued.isEmpty(), is(true));
+  }
+
+  @Test
+  public void ordinaryRemovalStillSendsGenericEmail() {
+    RecordingDelegate delegate = new RecordingDelegate();
+    List<Event> queued = new ArrayList<>();
+    ConfigurableEmailEventListenerProvider provider =
+        new ConfigurableEmailEventListenerProvider(delegate, true, queued::add);
+
+    Event removal =
+        event(
+            EventType.REMOVE_CREDENTIAL,
+            ImmutableMap.of(Details.CREDENTIAL_TYPE, "webauthn-passwordless"));
+    provider.onEvent(removal);
+
+    assertThat(delegate.events, equalTo(List.of(removal)));
+    assertThat(queued.isEmpty(), is(true));
   }
 
   @Test

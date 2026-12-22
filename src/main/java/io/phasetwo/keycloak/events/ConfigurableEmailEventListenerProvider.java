@@ -39,7 +39,9 @@ import org.keycloak.models.utils.KeycloakModelUtils;
  *       (removed credentials, ended sessions, errors) and ordinary credential updates are ignored
  *       by this notification. While the notification is on, the summary event is not passed to
  *       {@link EmailEventListenerProvider}, so the user gets the recovery email instead of a
- *       generic "credential updated" email, not both.
+ *       generic "credential updated" email, not both. For the same reason, the {@link
+ *       EventType#REMOVE_CREDENTIAL} events of a recovery (one per removed credential) are not
+ *       passed on either: the recovery email already tells the user about them.
  * </ul>
  *
  * <p>Emails are sent after the transaction commits, and only to users with a verified email
@@ -114,21 +116,34 @@ public class ConfigurableEmailEventListenerProvider implements EventListenerProv
    * reason=account_recovery}.
    */
   static boolean isAccountRecovery(Event event) {
-    if (event == null
-        || event.getType() != EventType.UPDATE_CREDENTIAL
-        || event.getDetails() == null) {
-      return false;
-    }
+    return event != null
+        && event.getType() == EventType.UPDATE_CREDENTIAL
+        && isRecoveryEvent(event);
+  }
+
+  /**
+   * True only for a successful {@link EventType#REMOVE_CREDENTIAL} that is part of an account
+   * recovery: {@code account_recovery=true} and {@code reason=account_recovery}.
+   */
+  static boolean isAccountRecoveryRemoval(Event event) {
+    return event != null
+        && event.getType() == EventType.REMOVE_CREDENTIAL
+        && isRecoveryEvent(event);
+  }
+
+  private static boolean isRecoveryEvent(Event event) {
     Map<String, String> details = event.getDetails();
-    return "true".equalsIgnoreCase(details.get(DETAIL_ACCOUNT_RECOVERY))
+    return details != null
+        && "true".equalsIgnoreCase(details.get(DETAIL_ACCOUNT_RECOVERY))
         && REASON_ACCOUNT_RECOVERY.equals(details.get(DETAIL_REASON));
   }
 
   @Override
   public void onEvent(Event event) {
     boolean accountRecovery = notifyRecoveryCodeLogin && isAccountRecovery(event);
-    if (!accountRecovery) {
-      // The recovery email replaces the generic "credential updated" email for the summary event.
+    // The recovery email replaces the generic "credential updated" email for the summary event
+    // and the generic "credential removed" emails for the credentials the recovery removed.
+    if (!accountRecovery && !(notifyRecoveryCodeLogin && isAccountRecoveryRemoval(event))) {
       delegate.onEvent(event);
     }
     if (notifyRecoveryCodeLogin
