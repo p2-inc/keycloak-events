@@ -21,8 +21,10 @@ import org.keycloak.models.RealmModel;
  * notification. Emails are only sent to users with an email address that has been verified.
  *
  * <p>The value {@value #RECOVERY_CODE_LOGIN} is not a Keycloak event type: it selects a
- * notification for a successful sign-in that used a recovery code. Other sign-ins do not send
- * email.
+ * notification for each use of a recovery code: a successful sign-in with one, or a completed
+ * account recovery (the summary {@code UPDATE_CREDENTIAL} event of the
+ * p2-inc/keycloak-account-recovery extension). Other sign-ins do not send email. For the account
+ * recovery summary, this notification replaces the generic {@code UPDATE_CREDENTIAL} email.
  */
 @JBossLog
 @AutoService(EventListenerProviderFactory.class)
@@ -46,7 +48,7 @@ public class ConfigurableEmailEventListenerProviderFactory implements EventListe
         EventType.REMOVE_CREDENTIAL);
   }
 
-  /** includedEvents value that enables the recovery code sign-in notification. */
+  /** includedEvents value that enables the recovery code sign-in and account recovery emails. */
   public static final String RECOVERY_CODE_LOGIN = "RECOVERY_CODE_LOGIN";
 
   private static final String INCLUDED_EVENTS_KEY =

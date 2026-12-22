@@ -32,6 +32,7 @@ Event listeners and utilities for Keycloak: send events to webhooks and SIEM pla
 | Script listener | Runs JavaScript you provide for each event | [Script event listener](docs/script-listener.md) |
 | MDC logger event store | Writes events to Keycloak's log as structured fields, in place of the database event store | [MDC logger event store](docs/mdc-logger-event-store.md) |
 | User change listener | A base class for running code when a user is added or removed | [User change listener](docs/user-change-listener.md) |
+| Email notifications | Emails users about failed sign-ins, credential changes and each use of a recovery code | [Email notifications](#email-notifications) |
 | Listener configuration | Per-realm configuration from realm attributes, and several instances of one listener, for these listeners and your own | [Configuring event listeners](docs/configuration.md) |
 
 SIEM guides: [Microsoft Sentinel](docs/payload-formats/azure-sentinel.md), [Datadog](docs/payload-formats/datadog.md), [Google SecOps](docs/payload-formats/google-secops.md), [Splunk HEC](docs/payload-formats/splunk-hec.md).
@@ -106,6 +107,19 @@ KC_SPI_EVENTS_LISTENER_EXT_EVENT_WEBHOOK_HTTPS_ONLY=true
 ```
 
 For the HTTP sender, use `ext-event-http` in place of `ext-event-webhook` (`KC_SPI_EVENTS_LISTENER_EXT_EVENT_HTTP_...`). A send refused by these rules is not retried, and the reason is logged.
+
+## Email notifications
+
+The `ext-event-email` listener emails a user, at a verified email address only, about security-relevant events in their account. Add it under **Realm settings** > **Events** > **Event listeners**. Choose what it sends with the realm attribute `_providerConfig.ext-event-email.includedEvents`, a `##`-separated list (see [Configuring event listeners](docs/configuration.md)). When the attribute is blank or missing, it sends `LOGIN_ERROR`, `UPDATE_CREDENTIAL`, `REMOVE_CREDENTIAL` and `RECOVERY_CODE_LOGIN`.
+
+`RECOVERY_CODE_LOGIN` is not a Keycloak event type. It turns on an email for each use of a recovery code:
+
+- **Sign-in with a recovery code**: a successful `LOGIN` whose `credential_type` detail is `recovery-authn-codes`. Other sign-ins send nothing.
+- **Account recovery with a recovery code**: the one summary `UPDATE_CREDENTIAL` event of a recovery by the account recovery extension (p2-inc/keycloak-account-recovery), recognized by the details `account_recovery=true` and `reason=account_recovery`. The other events of a recovery (`REMOVE_CREDENTIAL`, `LOGOUT`, `CUSTOM_REQUIRED_ACTION`, `UPDATE_CREDENTIAL_ERROR`) and ordinary credential updates don't send this email. For the summary event, this email replaces the generic "credential updated" email, so the user gets one email, not two.
+
+The templates are `event-recovery_code_login.ftl` and `event-account_recovery.ftl` (html and text), with the message keys `eventRecoveryCodeLogin{Subject,Body,BodyHtml}` and `eventAccountRecovery{Subject,Body,BodyHtml}`. An email theme can override them.
+
+To turn the recovery code emails off, list the other events explicitly, for example `LOGIN_ERROR##UPDATE_CREDENTIAL##REMOVE_CREDENTIAL`.
 
 ## Compatibility
 

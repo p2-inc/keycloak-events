@@ -26,10 +26,21 @@ import org.keycloak.models.utils.KeycloakModelUtils;
 
 /**
  * Emails the user about security-relevant events. Event types with a Keycloak email template are
- * handled by {@link EmailEventListenerProvider}. In addition, a successful sign-in that used a
- * recovery code ({@link EventType#LOGIN} with {@code credential_type} set to {@link
- * RecoveryAuthnCodesCredentialModel#TYPE}) sends a dedicated notification. Every other {@link
- * EventType#LOGIN} is ignored by this notification.
+ * handled by {@link EmailEventListenerProvider}. In addition, use of a recovery code sends a
+ * dedicated notification in two cases:
+ *
+ * <ul>
+ *   <li>a successful sign-in that used a recovery code ({@link EventType#LOGIN} with {@code
+ *       credential_type} set to {@link RecoveryAuthnCodesCredentialModel#TYPE}). Every other
+ *       {@link EventType#LOGIN} is ignored by this notification.
+ *   <li>a completed account recovery: the single summary {@link EventType#UPDATE_CREDENTIAL} event
+ *       with the details {@code account_recovery=true} and {@code reason=account_recovery}, as
+ *       emitted by the p2-inc/keycloak-account-recovery extension. Other events of a recovery
+ *       (removed credentials, ended sessions, errors) and ordinary credential updates are ignored
+ *       by this notification. While the notification is on, the summary event is not passed to
+ *       {@link EmailEventListenerProvider}, so the user gets the recovery email instead of a
+ *       generic "credential updated" email, not both.
+ * </ul>
  *
  * <p>Emails are sent after the transaction commits, and only to users with a verified email
  * address.
@@ -39,6 +50,16 @@ public class ConfigurableEmailEventListenerProvider implements EventListenerProv
 
   static final String RECOVERY_CODE_LOGIN_SUBJECT = "eventRecoveryCodeLoginSubject";
   static final String RECOVERY_CODE_LOGIN_TEMPLATE = "event-recovery_code_login.ftl";
+  static final String ACCOUNT_RECOVERY_SUBJECT = "eventAccountRecoverySubject";
+  static final String ACCOUNT_RECOVERY_TEMPLATE = "event-account_recovery.ftl";
+
+  /** Event detail set to {@code true} on every event of an account recovery. */
+  static final String DETAIL_ACCOUNT_RECOVERY = "account_recovery";
+
+  /** Event detail that, with {@link #REASON_ACCOUNT_RECOVERY}, marks the recovery summary. */
+  static final String DETAIL_REASON = "reason";
+
+  static final String REASON_ACCOUNT_RECOVERY = "account_recovery";
 
   private final EventListenerProvider delegate;
   private final boolean notifyRecoveryCodeLogin;
@@ -47,7 +68,8 @@ public class ConfigurableEmailEventListenerProvider implements EventListenerProv
   /**
    * @param session the current session
    * @param includedEvents event types handled by the Keycloak email templates
-   * @param notifyRecoveryCodeLogin whether to email the user after a sign-in with a recovery code
+   * @param notifyRecoveryCodeLogin whether to email the user after a sign-in or an account
+   *     recovery with a recovery code
    */
   public ConfigurableEmailEventListenerProvider(
       KeycloakSession session, Set<EventType> includedEvents, boolean notifyRecoveryCodeLogin) {
@@ -57,7 +79,7 @@ public class ConfigurableEmailEventListenerProvider implements EventListenerProv
       KeycloakSessionFactory factory = session.getKeycloakSessionFactory();
       EventListenerTransaction tx =
           new EventListenerTransaction(
-              null, event -> sendRecoveryCodeLoginEmail(session, factory, event));
+              null, event -> sendRecoveryCodeEmail(session, factory, event));
       session.getTransactionManager().enlistAfterCompletion(tx);
       this.recoveryCodeLoginQueue = tx::addEvent;
     } else {
@@ -86,11 +108,31 @@ public class ConfigurableEmailEventListenerProvider implements EventListenerProv
         event.getDetails().get(Details.CREDENTIAL_TYPE));
   }
 
+  /**
+   * True only for the single successful summary event of an account recovery: {@link
+   * EventType#UPDATE_CREDENTIAL} with {@code account_recovery=true} and {@code
+   * reason=account_recovery}.
+   */
+  static boolean isAccountRecovery(Event event) {
+    if (event == null
+        || event.getType() != EventType.UPDATE_CREDENTIAL
+        || event.getDetails() == null) {
+      return false;
+    }
+    Map<String, String> details = event.getDetails();
+    return "true".equalsIgnoreCase(details.get(DETAIL_ACCOUNT_RECOVERY))
+        && REASON_ACCOUNT_RECOVERY.equals(details.get(DETAIL_REASON));
+  }
+
   @Override
   public void onEvent(Event event) {
-    delegate.onEvent(event);
+    boolean accountRecovery = notifyRecoveryCodeLogin && isAccountRecovery(event);
+    if (!accountRecovery) {
+      // The recovery email replaces the generic "credential updated" email for the summary event.
+      delegate.onEvent(event);
+    }
     if (notifyRecoveryCodeLogin
-        && isRecoveryCodeLogin(event)
+        && (accountRecovery || isRecoveryCodeLogin(event))
         && event.getRealmId() != null
         && event.getUserId() != null) {
       recoveryCodeLoginQueue.accept(event);
@@ -102,7 +144,7 @@ public class ConfigurableEmailEventListenerProvider implements EventListenerProv
     delegate.onEvent(event, includeRepresentation);
   }
 
-  private static void sendRecoveryCodeLoginEmail(
+  private static void sendRecoveryCodeEmail(
       KeycloakSession session, KeycloakSessionFactory factory, Event event) {
     HttpRequest request = session.getContext().getHttpRequest();
     KeycloakModelUtils.runJobInTransaction(
@@ -120,17 +162,22 @@ public class ConfigurableEmailEventListenerProvider implements EventListenerProv
           UserModel user = s.users().getUserById(realm, event.getUserId());
           if (user == null || user.getEmail() == null || !user.isEmailVerified()) return;
 
+          boolean recovery = isAccountRecovery(event);
           Map<String, Object> attributes = new HashMap<>();
           attributes.put("event", new EventBean(event));
           try {
             s.getProvider(EmailTemplateProvider.class)
                 .setRealm(realm)
                 .setUser(user)
-                .send(RECOVERY_CODE_LOGIN_SUBJECT, RECOVERY_CODE_LOGIN_TEMPLATE, attributes);
+                .send(
+                    recovery ? ACCOUNT_RECOVERY_SUBJECT : RECOVERY_CODE_LOGIN_SUBJECT,
+                    recovery ? ACCOUNT_RECOVERY_TEMPLATE : RECOVERY_CODE_LOGIN_TEMPLATE,
+                    attributes);
           } catch (EmailException e) {
             log.warnf(
                 e,
-                "Failed to send recovery code sign-in email for user %s in realm %s",
+                "Failed to send recovery code %s email for user %s in realm %s",
+                recovery ? "account recovery" : "sign-in",
                 user.getId(),
                 realm.getName());
           }
