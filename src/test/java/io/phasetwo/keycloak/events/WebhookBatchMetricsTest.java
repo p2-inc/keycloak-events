@@ -18,20 +18,27 @@ import io.phasetwo.keycloak.RecordingServer.Captured;
 import io.phasetwo.keycloak.RecordingServer.Reply;
 import io.phasetwo.keycloak.events.WebhookBatchConfig.Limits;
 import io.phasetwo.keycloak.events.WebhookBatchConfig.Settings;
+import io.phasetwo.keycloak.events.WebhookBatcher.BatchQueue;
+import io.phasetwo.keycloak.events.WebhookBatcher.DropReason;
 import io.phasetwo.keycloak.events.auth.OAuth2TokenCache;
 import io.phasetwo.keycloak.events.format.DefaultPayloadFormatter;
+import io.phasetwo.keycloak.events.format.FormattedPayload;
 import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The batcher reports queue sizes, deliveries, drops and requests, per webhook or in total. */
 public class WebhookBatchMetricsTest {
@@ -60,19 +67,17 @@ public class WebhookBatchMetricsTest {
   }
 
   void batcher(boolean perWebhook) {
+    batcher(new MicrometerWebhookBatchMetrics(registry, perWebhook));
+  }
+
+  void batcher(WebhookBatchMetrics metrics) {
     WebhookSenderEventListenerProvider sender =
         new WebhookSenderEventListenerProvider(
             null, new WebhookSenderConfig(false, false), new OAuth2TokenCache(WAIT));
     sender.setConfig(Map.of("retry", false));
     // the test receiver is on localhost, which the default outbound policy blocks
     sender.setOutboundPolicy(OutboundHttpPolicy.builder().allowLoopback(true).build());
-    batcher =
-        new WebhookBatcher(
-            sender,
-            Limits.DEFAULT,
-            2,
-            2000,
-            new MicrometerWebhookBatchMetrics(registry, perWebhook));
+    batcher = new WebhookBatcher(sender, Limits.DEFAULT, 2, 2000, metrics);
   }
 
   WebhookBatcher.Destination destination(String webhookId) {
@@ -243,5 +248,139 @@ public class WebhookBatchMetricsTest {
     assertThat(dropped.count(), is(3.0));
     assertThat(registry.getMeters(), empty());
     batcher = null;
+  }
+
+  @Test
+  public void testRetirementKeepsReplacementQueueMeters() throws Exception {
+    CountDownLatch retiring = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    WebhookBatchMetrics micrometer = new MicrometerWebhookBatchMetrics(registry, true);
+    // pauses the retirement of the first queue between its removal steps
+    batcher(
+        new Delegating(micrometer) {
+          @Override
+          public void queueRetired(BatchQueue q) {
+            retiring.countDown();
+            try {
+              resume.await(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            super.queueRetired(q);
+          }
+        });
+    Settings s = new Settings(10, 1_000_000, 60_000, 100);
+    WebhookBatcher.Destination d = destination("wh-1");
+    // create the queue, then let it go idle
+    batcher.enqueue(d, event(0), formatter, new Settings(1, 1_000_000, 60_000, 100), null);
+    await(() -> counter("delivered", "wh-1") == 1.0);
+    await(() -> gauge("pending", "wh-1") == 0.0 && gauge("in.flight", "wh-1") == 0.0);
+
+    CompletableFuture<Void> retire = CompletableFuture.runAsync(() -> batcher.retireIdleQueues(0));
+    assertThat(retiring.await(WAIT.toMillis(), TimeUnit.MILLISECONDS), is(true));
+    CompletableFuture<Void> enqueue =
+        CompletableFuture.runAsync(
+            () -> {
+              try {
+                batcher.enqueue(d, event(1), formatter, s, null);
+              } catch (IOException e) {
+                throw new RuntimeException(e);
+              }
+            });
+    // give the enqueue a chance to slip in while the old queue is retiring
+    Thread.sleep(200);
+    resume.countDown();
+    retire.get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+    enqueue.get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+
+    assertThat(search("pending", "wh-1").gauge(), notNullValue());
+    assertThat(gauge("pending", "wh-1"), is(1.0));
+    assertThat(counter("enqueued", "wh-1"), is(1.0));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testFormatFailureIsCounted(boolean perWebhook) throws Exception {
+    batcher(perWebhook);
+    String webhook = perWebhook ? "wh-1" : null;
+    Settings s = new Settings(10, 1_000_000, 60_000, 100);
+    WebhookBatcher.Destination d = destination("wh-1");
+    DefaultPayloadFormatter failing =
+        new DefaultPayloadFormatter() {
+          @Override
+          public FormattedPayload format(List<ExtendedAdminEvent> events, Map<String, String> c)
+              throws IOException {
+            throw new IOException("bad event");
+          }
+        };
+    // the webhook's first event, before it has a queue
+    try {
+      batcher.enqueue(d, event(0), failing, s, null);
+      throw new AssertionError("expected IOException");
+    } catch (IOException expected) {
+    }
+    var dropped = search("dropped", webhook).tag("reason", "format_error").counter();
+    assertThat(dropped, notNullValue());
+    assertThat(dropped.count(), is(1.0));
+
+    // and once it has one
+    batcher.enqueue(d, event(1), formatter, s, null);
+    try {
+      batcher.enqueue(d, event(2), failing, s, null);
+      throw new AssertionError("expected IOException");
+    } catch (IOException expected) {
+    }
+    assertThat(dropped.count(), is(2.0));
+    assertThat(counter("enqueued", webhook), is(1.0));
+    assertThat(gauge("pending", webhook), is(1.0));
+  }
+
+  /** Passes every call on, for tests that intercept one. */
+  static class Delegating implements WebhookBatchMetrics {
+    final WebhookBatchMetrics d;
+
+    Delegating(WebhookBatchMetrics d) {
+      this.d = d;
+    }
+
+    @Override
+    public void bind(WebhookBatcher batcher) {
+      d.bind(batcher);
+    }
+
+    @Override
+    public void queueCreated(BatchQueue q) {
+      d.queueCreated(q);
+    }
+
+    @Override
+    public void queueRetired(BatchQueue q) {
+      d.queueRetired(q);
+    }
+
+    @Override
+    public void enqueued(BatchQueue q) {
+      d.enqueued(q);
+    }
+
+    @Override
+    public void request(BatchQueue q, int events, int bytes, long nanos, boolean success) {
+      d.request(q, events, bytes, nanos, success);
+    }
+
+    @Override
+    public void delivered(BatchQueue q, int events) {
+      d.delivered(q, events);
+    }
+
+    @Override
+    public void dropped(BatchQueue q, DropReason reason, int events) {
+      d.dropped(q, reason, events);
+    }
+
+    @Override
+    public void close() {
+      d.close();
+    }
   }
 }

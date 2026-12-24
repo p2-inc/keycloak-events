@@ -240,21 +240,19 @@ public class WebhookBatcher {
       Settings settings,
       String baseUri)
       throws IOException {
+    String key = key(destination);
     // format alone first: it sizes the event, and a bad event fails here instead of in a batch
-    int bytes = formatter.format(List.of(event), destination.config()).body().length;
+    int bytes;
+    try {
+      bytes = formatter.format(List.of(event), destination.config()).body().length;
+    } catch (IOException | RuntimeException e) {
+      formatFailed(key, destination, event);
+      throw e;
+    }
     Entry entry =
         new Entry(event, bytes, destination, formatter, settings, baseUri, System.nanoTime());
-    String key = key(destination);
     while (true) {
-      BatchQueue q =
-          queues.computeIfAbsent(
-              key,
-              k -> {
-                BatchQueue created =
-                    new BatchQueue(k, destination.webhookId(), event.getRealmName());
-                metrics.queueCreated(created);
-                return created;
-              });
+      BatchQueue q = queue(key, destination, event);
       synchronized (q) {
         if (q.retired) continue;
         q.lastActivityNanos = entry.enqueuedNanos();
@@ -268,6 +266,33 @@ public class WebhookBatcher {
           metrics.enqueued(q);
           maybeFlush(q);
         }
+        return;
+      }
+    }
+  }
+
+  /** A webhook's queue, created if it has none. Check {@code retired} once its lock is held. */
+  private BatchQueue queue(String key, Destination destination, ExtendedAdminEvent event) {
+    return queues.computeIfAbsent(
+        key,
+        k -> {
+          BatchQueue created = new BatchQueue(k, destination.webhookId(), event.getRealmName());
+          metrics.queueCreated(created);
+          return created;
+        });
+  }
+
+  /**
+   * Count an event that couldn't be formatted for queueing. The caller logs it. This creates the
+   * webhook's queue if needed, so even its first event is counted; an unused queue is retired.
+   */
+  private void formatFailed(String key, Destination destination, ExtendedAdminEvent event) {
+    while (true) {
+      BatchQueue q = queue(key, destination, event);
+      synchronized (q) {
+        if (q.retired) continue;
+        q.lastActivityNanos = System.nanoTime();
+        metrics.dropped(q, DropReason.FORMAT_ERROR, 1);
         return;
       }
     }
@@ -528,8 +553,10 @@ public class WebhookBatcher {
             && q.timer == null
             && now - q.lastActivityNanos >= idleNanos) {
           q.retired = true;
-          queues.remove(q.key, q);
+          // remove the meters while the queue is still mapped: a replacement for the same webhook
+          // can't be created until it's gone, and would otherwise share these meters
           metrics.queueRetired(q);
+          queues.remove(q.key, q);
         }
       }
     }
