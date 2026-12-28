@@ -280,6 +280,8 @@ phasetwo_webhook_batch_oldest_age_seconds > 300
 increase(phasetwo_webhook_batch_dropped_events_total[5m]) > 0
 ```
 
+The drop alert can miss drops on a webhook that rarely gets events. Its counters are created with its first event, so if that event is dropped before the next scrape, Prometheus first sees the counter at 1 and `increase` reports nothing. With `batchMetrics=aggregate`, the counters stay for as long as the server runs, so only drops before the first scrape after batching starts can be missed. The log has a warning for dropped events in either mode.
+
 On a server with many batching webhooks, `batchMetrics=aggregate` keeps the number of time series small.
 
 ## Recording what was sent
