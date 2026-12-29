@@ -122,6 +122,8 @@ public class WebhookBatcher {
     // whether queueCreated was reported
     boolean metered;
     boolean retired;
+    // shutdown gave up on what was left and counted it as dropped
+    boolean abandoned;
     long overflowDropped;
     long lastOverflowLogNanos;
     // copies of the state above for metrics, which read them without the lock
@@ -417,8 +419,7 @@ public class WebhookBatcher {
       } catch (Exception e) {
         log.warnf(
             e, "Webhook %s: unable to format a batch of %d events", q.label(), sending.size());
-        dropped(q, sending, DropReason.FORMAT_ERROR, null);
-        complete(q);
+        completeDropped(q, sending, DropReason.FORMAT_ERROR, null);
         return;
       }
       task =
@@ -437,17 +438,15 @@ public class WebhookBatcher {
       task.setTimeoutMillis(timeoutMillis());
       sender.send(task);
       metrics.request(q, sending.size(), bytes, System.nanoTime() - start, true);
-      metrics.delivered(q, sending.size());
       log.debugf("Webhook %s: delivered a batch of %d events", q.label(), sending.size());
-      complete(q);
+      completeDelivered(q, sending);
     } catch (SenderException e) {
       metrics.request(q, sending.size(), bytes, System.nanoTime() - start, false);
       onFailure(q, sending, task, e);
     } catch (Throwable t) {
       metrics.request(q, sending.size(), bytes, System.nanoTime() - start, false);
       log.warnf(t, "Webhook %s: error sending a batch of %d events", q.label(), sending.size());
-      dropped(q, sending, DropReason.ERROR, null);
-      complete(q);
+      completeDropped(q, sending, DropReason.ERROR, null);
     }
   }
 
@@ -456,6 +455,7 @@ public class WebhookBatcher {
     if (status == PAYLOAD_TOO_LARGE && sending.size() > 1) {
       // send it again as smaller batches, and keep them smaller until the queue empties
       synchronized (q) {
+        if (q.abandoned) return;
         q.eventCap = Math.max(1, sending.size() / 2);
         returnToFront(q, sending);
         q.inFlight = null;
@@ -468,8 +468,7 @@ public class WebhookBatcher {
     boolean refused = e.getCause() instanceof DisallowedDestinationException;
     boolean retryable = !refused && (e.isRetryable() || status == SenderException.NO_STATUS);
     if (!retryable) {
-      dropped(q, sending, DropReason.REJECTED, statusOrNull(e));
-      complete(q);
+      completeDropped(q, sending, DropReason.REJECTED, statusOrNull(e));
       return;
     }
     synchronized (q) {
@@ -483,9 +482,8 @@ public class WebhookBatcher {
         }
       }
     }
-    dropped(
+    completeDropped(
         q, sending, closing ? DropReason.SHUTDOWN : DropReason.RETRIES_EXHAUSTED, statusOrNull(e));
-    complete(q);
   }
 
   private void retry(BatchQueue q) {
@@ -500,13 +498,31 @@ public class WebhookBatcher {
     if (task != null) sendBatch(q, batch, task);
   }
 
-  private void complete(BatchQueue q) {
+  // A batch is counted and taken out of flight under one lock, so that shutdown, which counts
+  // whatever is still in flight as dropped, can't count it as well.
+
+  private void completeDelivered(BatchQueue q, List<Entry> batch) {
     synchronized (q) {
-      q.inFlight = null;
-      q.lastActivityNanos = System.nanoTime();
-      if (q.pending.isEmpty()) q.eventCap = Integer.MAX_VALUE;
-      maybeFlush(q);
+      if (q.abandoned) return;
+      metrics.delivered(q, batch.size());
+      complete(q);
     }
+  }
+
+  private void completeDropped(BatchQueue q, List<Entry> batch, DropReason reason, Integer status) {
+    synchronized (q) {
+      if (q.abandoned) return;
+      dropped(q, batch, reason, status);
+      complete(q);
+    }
+  }
+
+  /** Move on to the next batch. Holds q. */
+  private void complete(BatchQueue q) {
+    q.inFlight = null;
+    q.lastActivityNanos = System.nanoTime();
+    if (q.pending.isEmpty()) q.eventCap = Integer.MAX_VALUE;
+    maybeFlush(q);
   }
 
   private int timeoutMillis() {
@@ -635,7 +651,8 @@ public class WebhookBatcher {
     for (BatchQueue q : queues.values()) {
       synchronized (q) {
         int left = q.outstanding();
-        if (left > 0) {
+        if (left > 0 && !q.abandoned) {
+          q.abandoned = true;
           metrics.dropped(q, DropReason.SHUTDOWN, left);
           log.warnf(
               "Webhook %s: %d event(s) not delivered before shutdown (timeout %d ms)",
