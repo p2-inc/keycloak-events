@@ -56,6 +56,7 @@ public abstract class AbstractResourceTest {
             .withReuse(true)
             .withProviderClassesFrom("target/classes")
             .withProviderLibsFrom(getDeps())
+            .withEnabledMetrics()
             .withAccessToHost(true);
     if (isJacocoPresent()) {
       keycloakContainer =

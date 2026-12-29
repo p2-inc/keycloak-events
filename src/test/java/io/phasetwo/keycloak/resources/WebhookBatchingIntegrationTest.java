@@ -84,6 +84,20 @@ public class WebhookBatchingIntegrationTest extends AbstractResourceTest {
         .forEach(u -> keycloak.realm("master").users().delete(u.getId()));
   }
 
+  /** Scrape Keycloak's metrics until they contain {@code line}. */
+  String awaitMetrics(String line) throws Exception {
+    long deadline = System.nanoTime() + WAIT.toNanos();
+    String metrics = "";
+    while (System.nanoTime() < deadline) {
+      metrics =
+          LegacySimpleHttp.doGet(container.getMgmtServerUrl() + "/metrics", httpClient).asString();
+      if (metrics.contains(line)) return metrics;
+      Thread.sleep(200);
+    }
+    log.infof("metrics without %s: %s", line, metrics);
+    throw new AssertionError("metrics never contained " + line);
+  }
+
   static List<Map<String, Object>> entries(Captured c) throws Exception {
     return JsonSerialization.readValue(c.body(), new TypeReference<List<Map<String, Object>>>() {});
   }
@@ -145,6 +159,23 @@ public class WebhookBatchingIntegrationTest extends AbstractResourceTest {
       List<String> usernames = new ArrayList<>();
       for (Map<String, Object> entry : entries(c)) usernames.add(createdUsername(entry));
       assertThat(usernames, containsInAnyOrder(prefix + 0, prefix + 1, prefix + 2));
+
+      // the batch shows up in Keycloak's metrics
+      String delivered =
+          "phasetwo_webhook_batch_delivered_events_total{realm=\"master\",webhook=\""
+              + id
+              + "\"} 3.0";
+      String metrics = awaitMetrics(delivered);
+      assertThat(
+          metrics.contains(
+              "phasetwo_webhook_batch_request_size_events_max{realm=\"master\",webhook=\""
+                  + id
+                  + "\"} 3.0"),
+          is(true));
+      assertThat(
+          metrics.contains(
+              "phasetwo_webhook_batch_pending_events{realm=\"master\",webhook=\"" + id + "\"} 0.0"),
+          is(true));
     } finally {
       delete(id);
       deleteUsers("batch-user-" + run);
