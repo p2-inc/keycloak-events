@@ -119,6 +119,8 @@ public class WebhookBatcher {
     // lowered after a 413, until the queue empties
     int eventCap = Integer.MAX_VALUE;
     long lastActivityNanos;
+    // whether queueCreated was reported
+    boolean metered;
     boolean retired;
     long overflowDropped;
     long lastOverflowLogNanos;
@@ -199,7 +201,8 @@ public class WebhookBatcher {
       int httpTimeoutMillis,
       WebhookBatchMetrics metrics) {
     this.sender = sender;
-    this.metrics = metrics;
+    // a metrics failure must not lose events or leave a queue half updated
+    this.metrics = new GuardedWebhookBatchMetrics(metrics);
     this.limits = limits;
     this.httpTimeoutMillis = httpTimeoutMillis;
     this.exec = new ScheduledThreadPoolExecutor(Math.max(1, threads), daemonThreads());
@@ -207,7 +210,7 @@ public class WebhookBatcher {
     this.sweeper =
         exec.scheduleWithFixedDelay(
             this::retireIdleQueues, SWEEP_MILLIS, SWEEP_MILLIS, TimeUnit.MILLISECONDS);
-    metrics.bind(this);
+    this.metrics.bind(this);
   }
 
   private static ThreadFactory daemonThreads() {
@@ -255,6 +258,7 @@ public class WebhookBatcher {
       BatchQueue q = queue(key, destination, event);
       synchronized (q) {
         if (q.retired) continue;
+        meter(q);
         q.lastActivityNanos = entry.enqueuedNanos();
         if (closing) {
           dropped(q, List.of(entry), DropReason.SHUTDOWN, null);
@@ -274,12 +278,17 @@ public class WebhookBatcher {
   /** A webhook's queue, created if it has none. Check {@code retired} once its lock is held. */
   private BatchQueue queue(String key, Destination destination, ExtendedAdminEvent event) {
     return queues.computeIfAbsent(
-        key,
-        k -> {
-          BatchQueue created = new BatchQueue(k, destination.webhookId(), event.getRealmName());
-          metrics.queueCreated(created);
-          return created;
-        });
+        key, k -> new BatchQueue(k, destination.webhookId(), event.getRealmName()));
+  }
+
+  /**
+   * Report a new queue on its first use, rather than in {@link #queue}, where the map would be
+   * locked meanwhile. Holds q.
+   */
+  private void meter(BatchQueue q) {
+    if (q.metered) return;
+    q.metered = true;
+    metrics.queueCreated(q);
   }
 
   /**
@@ -291,6 +300,7 @@ public class WebhookBatcher {
       BatchQueue q = queue(key, destination, event);
       synchronized (q) {
         if (q.retired) continue;
+        meter(q);
         q.lastActivityNanos = System.nanoTime();
         metrics.dropped(q, DropReason.FORMAT_ERROR, 1);
         return;

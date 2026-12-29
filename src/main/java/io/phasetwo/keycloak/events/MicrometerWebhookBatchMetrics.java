@@ -36,7 +36,7 @@ final class MicrometerWebhookBatchMetrics implements WebhookBatchMetrics {
 
   /** The meters counting one webhook's events, or all of them. */
   private final class Meters {
-    final List<Meter> all = new ArrayList<>();
+    final List<Meter> all;
     final Counter enqueued;
     final Counter delivered;
     final Map<DropReason, Counter> dropped = new EnumMap<>(DropReason.class);
@@ -45,7 +45,9 @@ final class MicrometerWebhookBatchMetrics implements WebhookBatchMetrics {
     final Timer success;
     final Timer failure;
 
-    Meters(Tags tags) {
+    /** Adds each meter to {@code all} as it's registered. */
+    Meters(Tags tags, List<Meter> all) {
+      this.all = all;
       enqueued =
           add(
               Counter.builder(PREFIX + "enqueued")
@@ -106,7 +108,6 @@ final class MicrometerWebhookBatchMetrics implements WebhookBatchMetrics {
   private final MeterRegistry registry;
   private final boolean perWebhook;
   private final Map<BatchQueue, Meters> queues = new ConcurrentHashMap<>();
-  private final List<Meter> aggregateGauges = new ArrayList<>();
   private Meters aggregate;
 
   MicrometerWebhookBatchMetrics(MeterRegistry registry, boolean perWebhook) {
@@ -122,28 +123,47 @@ final class MicrometerWebhookBatchMetrics implements WebhookBatchMetrics {
   @Override
   public synchronized void bind(WebhookBatcher batcher) {
     if (perWebhook) return;
-    aggregate = new Meters(Tags.empty());
-    aggregateGauges.addAll(gauges(batcher, Tags.empty(), WebhookBatcher::stats));
+    aggregate = register(batcher, Tags.empty(), WebhookBatcher::stats);
   }
 
-  /** The pending, in-flight and oldest-age gauges of one queue or of all of them. */
-  private <T> List<Meter> gauges(T obj, Tags tags, Function<T, WebhookBatcher.Stats> stats) {
+  /** Register the meters and gauges of one queue or of all of them; none if any of them fails. */
+  private <T> Meters register(T obj, Tags tags, Function<T, WebhookBatcher.Stats> stats) {
+    List<Meter> all = new ArrayList<>();
+    try {
+      Meters m = new Meters(tags, all);
+      gauges(all, obj, tags, stats);
+      return m;
+    } catch (Throwable t) {
+      try {
+        removeAll(all);
+      } catch (RuntimeException e) {
+        t.addSuppressed(e);
+      }
+      throw t;
+    }
+  }
+
+  /** Add the pending, in-flight and oldest-age gauges of one queue or of all of them. */
+  private <T> void gauges(
+      List<Meter> all, T obj, Tags tags, Function<T, WebhookBatcher.Stats> stats) {
     ToDoubleFunction<T> pending = o -> stats.apply(o).pending();
     ToDoubleFunction<T> inFlight = o -> stats.apply(o).inFlight();
     ToDoubleFunction<T> oldest = o -> stats.apply(o).oldestAgeMillis();
-    return List.of(
+    all.add(
         Gauge.builder(PREFIX + "pending", obj, pending)
             .description("Events waiting for a batch")
             .baseUnit("events")
             .tags(tags)
             .strongReference(true)
-            .register(registry),
+            .register(registry));
+    all.add(
         Gauge.builder(PREFIX + "in.flight", obj, inFlight)
             .description("Events in a batch being sent or waiting to be retried")
             .baseUnit("events")
             .tags(tags)
             .strongReference(true)
-            .register(registry),
+            .register(registry));
+    all.add(
         TimeGauge.builder(PREFIX + "oldest.age", obj, TimeUnit.MILLISECONDS, oldest)
             .description("How long the oldest undelivered event has waited")
             .tags(tags)
@@ -166,16 +186,13 @@ final class MicrometerWebhookBatchMetrics implements WebhookBatchMetrics {
   @Override
   public void queueCreated(BatchQueue q) {
     if (!perWebhook) return;
-    Tags tags = tags(q);
-    Meters m = new Meters(tags);
-    m.all.addAll(gauges(q, tags, BatchQueue::stats));
-    queues.put(q, m);
+    queues.put(q, register(q, tags(q), BatchQueue::stats));
   }
 
   @Override
   public void queueRetired(BatchQueue q) {
     Meters m = perWebhook ? queues.remove(q) : null;
-    if (m != null) m.all.forEach(registry::remove);
+    if (m != null) removeAll(m.all);
   }
 
   @Override
@@ -207,11 +224,24 @@ final class MicrometerWebhookBatchMetrics implements WebhookBatchMetrics {
 
   @Override
   public synchronized void close() {
-    queues.values().forEach(m -> m.all.forEach(registry::remove));
+    List<Meter> all = new ArrayList<>();
+    queues.values().forEach(m -> all.addAll(m.all));
+    if (aggregate != null) all.addAll(aggregate.all);
     queues.clear();
-    if (aggregate != null) aggregate.all.forEach(registry::remove);
-    aggregateGauges.forEach(registry::remove);
-    aggregateGauges.clear();
     aggregate = null;
+    removeAll(all);
+  }
+
+  /** Remove every meter, even if removing one fails; the first failure is thrown at the end. */
+  private void removeAll(List<Meter> meters) {
+    RuntimeException failure = null;
+    for (Meter meter : meters) {
+      try {
+        registry.remove(meter);
+      } catch (RuntimeException e) {
+        if (failure == null) failure = e;
+      }
+    }
+    if (failure != null) throw failure;
   }
 }

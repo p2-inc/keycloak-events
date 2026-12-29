@@ -6,8 +6,12 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.config.MeterFilter;
 import io.micrometer.core.instrument.search.Search;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
@@ -26,6 +30,7 @@ import io.phasetwo.keycloak.events.format.FormattedPayload;
 import io.phasetwo.keycloak.events.http.OutboundHttpPolicy;
 import io.phasetwo.keycloak.representation.ExtendedAdminEvent;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -33,6 +38,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -333,6 +339,85 @@ public class WebhookBatchMetricsTest {
     assertThat(dropped.count(), is(2.0));
     assertThat(counter("enqueued", webhook), is(1.0));
     assertThat(gauge("pending", webhook), is(1.0));
+  }
+
+  @Test
+  public void testFailedMeterRemovalStillRetiresQueue() throws Exception {
+    batcher(true);
+    registry
+        .config()
+        .onMeterRemoved(
+            m -> {
+              throw new IllegalStateException("listener");
+            });
+    WebhookBatcher.Destination d = destination("wh-1");
+    batcher.enqueue(d, event(0), formatter, new Settings(1, 1_000_000, 60_000, 100), null);
+    await(() -> counter("delivered", "wh-1") == 1.0);
+    await(() -> gauge("pending", "wh-1") == 0.0 && gauge("in.flight", "wh-1") == 0.0);
+
+    batcher.retireIdleQueues(0);
+    assertThat(registry.getMeters(), empty());
+
+    // a queue left mapped but retired would make this spin forever
+    Settings s = new Settings(10, 1_000_000, 60_000, 100);
+    assertTimeoutPreemptively(WAIT, () -> batcher.enqueue(d, event(1), formatter, s, null));
+    assertThat(gauge("pending", "wh-1"), is(1.0));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testFailedMeterRegistrationStillDelivers(boolean perWebhook) throws Exception {
+    registry
+        .config()
+        .meterFilter(
+            new MeterFilter() {
+              @Override
+              public Meter.Id map(Meter.Id id) {
+                // partway through, after some meters have been registered
+                if (id.getName().equals(P + "in.flight")) throw new IllegalStateException("filter");
+                return id;
+              }
+            });
+    batcher(perWebhook);
+    Settings s = new Settings(1, 1_000_000, 60_000, 100);
+    batcher.enqueue(destination("wh-1"), event(0), formatter, s, null);
+    server.await(WAIT, r -> true);
+    await(() -> batcher.outstanding() == 0);
+    // nothing is left behind that would never be updated or removed
+    assertThat(registry.getMeters(), empty());
+  }
+
+  @Test
+  public void testFailingMetricsDontAffectDelivery() throws Exception {
+    // every call throws, including those made around a send
+    WebhookBatchMetrics failing =
+        (WebhookBatchMetrics)
+            Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] {WebhookBatchMetrics.class},
+                (proxy, method, args) -> {
+                  throw new IllegalStateException(method.getName());
+                });
+    batcher(failing);
+    Settings s = new Settings(1, 1_000_000, 60_000, 100);
+    WebhookBatcher.Destination d = destination("wh-1");
+    AtomicInteger requests = new AtomicInteger();
+    responder = c -> Reply.status(requests.incrementAndGet() == 1 ? 500 : 202);
+    // the first batch fails and is dropped, and the queue moves on to the second
+    batcher.enqueue(d, event(0), formatter, s, null);
+    batcher.enqueue(d, event(1), formatter, s, null);
+    await(() -> requests.get() == 2 && batcher.outstanding() == 0);
+
+    // the original format failure is what the caller sees
+    DefaultPayloadFormatter bad =
+        new DefaultPayloadFormatter() {
+          @Override
+          public FormattedPayload format(List<ExtendedAdminEvent> events, Map<String, String> c)
+              throws IOException {
+            throw new IOException("bad event");
+          }
+        };
+    assertThrows(IOException.class, () -> batcher.enqueue(d, event(2), bad, s, null));
   }
 
   /** Passes every call on, for tests that intercept one. */
