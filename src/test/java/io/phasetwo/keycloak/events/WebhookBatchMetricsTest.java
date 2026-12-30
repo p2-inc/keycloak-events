@@ -256,6 +256,70 @@ public class WebhookBatchMetricsTest {
     batcher = null;
   }
 
+  /** A request that ends after shutdown has written off its events doesn't count them again. */
+  @ParameterizedTest
+  @ValueSource(ints = {202, 400, 500})
+  public void testLateResultIsNotCountedAfterShutdown(int status) throws Exception {
+    CountDownLatch release = new CountDownLatch(1);
+    CountDownLatch requestDone = new CountDownLatch(1);
+    AtomicInteger delivered = new AtomicInteger();
+    AtomicInteger dropped = new AtomicInteger();
+    batcher(
+        new Delegating(new MicrometerWebhookBatchMetrics(registry, true)) {
+          @Override
+          public void request(BatchQueue q, int events, int bytes, long nanos, boolean success) {
+            super.request(q, events, bytes, nanos, success);
+            requestDone.countDown();
+          }
+
+          @Override
+          public void delivered(BatchQueue q, int events) {
+            delivered.addAndGet(events);
+            super.delivered(q, events);
+          }
+
+          @Override
+          public void dropped(BatchQueue q, DropReason reason, int events) {
+            dropped.addAndGet(events);
+            super.dropped(q, reason, events);
+          }
+
+          @Override
+          public void close() {
+            // shutdown has counted what was left; now let the request finish
+            release.countDown();
+            try {
+              requestDone.await(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+              // its outcome would be counted right after the request
+              Thread.sleep(100);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            super.close();
+          }
+        });
+    responder =
+        c -> {
+          try {
+            release.await(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          return Reply.status(status);
+        };
+    Settings s = new Settings(1, 1_000_000, 60_000, 100);
+    WebhookBatcher.Destination d = destination("wh-1");
+    for (int i = 0; i < 3; i++) batcher.enqueue(d, event(i), formatter, s, null);
+    // sent before shutdown, so its timeout is not cut to the drain deadline
+    server.await(WAIT, r -> true);
+    batcher.shutdown(Duration.ofMillis(50));
+    batcher = null;
+
+    assertThat(requestDone.getCount(), is(0L));
+    assertThat(dropped.get(), is(3));
+    assertThat(delivered.get(), is(0));
+  }
+
   @Test
   public void testRetirementKeepsReplacementQueueMeters() throws Exception {
     CountDownLatch retiring = new CountDownLatch(1);
