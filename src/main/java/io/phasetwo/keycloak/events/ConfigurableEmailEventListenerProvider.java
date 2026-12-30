@@ -161,6 +161,12 @@ public class ConfigurableEmailEventListenerProvider implements EventListenerProv
 
   private static void sendRecoveryCodeEmail(
       KeycloakSession session, KeycloakSessionFactory factory, Event event) {
+    // Same pattern as Keycloak's EmailEventListenerProvider.sendEmail. This runs after the
+    // original transaction completed, so the realm and user are read in a new session
+    // (keycloak#15656). That session is not attached to the web request, so the request is
+    // passed across: without it the email locale ignores the browser's Accept-Language and
+    // locale cookie, and email templates get no `url` attribute. The request is still active
+    // here because after-completion runs before the response is sent.
     HttpRequest request = session.getContext().getHttpRequest();
     KeycloakModelUtils.runJobInTransaction(
         factory,
